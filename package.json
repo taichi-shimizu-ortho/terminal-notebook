@@ -1,0 +1,17 @@
+{
+  "name": "terminal-notebook",
+  "version": "0.1.0",
+  "description": "Local-first macOS desktop app for running single shell commands and copying isolated output",
+  "private": true,
+  "main": "src/main/index.js",
+  "scripts": {
+    "start": "electron .",
+    "test": "node --test test/*.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "electron": "^45.7.0"
+  }
+}

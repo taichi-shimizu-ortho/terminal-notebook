@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src 'self'; style-src 'self'; font-src 'self'; img-src 'none'; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none';"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Terminal Notebook</title>
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="app-header">
+        <div class="brand">
+          <h1 class="brand-title">Terminal Notebook</h1>
+          <span id="history-mode-pill" class="pill pill-muted">History: Off (In-memory)</span>
+          <span id="shell-pill" class="pill pill-mono">/bin/zsh -c</span>
+        </div>
+        <div class="header-actions">
+          <button id="find-toggle-btn" type="button" class="btn btn-secondary btn-sm" title="Find in selected run (Cmd+F)">
+            Find (⌘F)
+          </button>
+          <button id="history-toggle-btn" type="button" class="btn btn-secondary btn-sm" aria-expanded="false">
+            <span id="history-dot" class="status-dot status-dot-neutral" aria-hidden="true"></span>
+            History
+          </button>
+          <button id="env-toggle-btn" type="button" class="btn btn-secondary btn-sm" aria-expanded="false">
+            <span id="env-dot" class="status-dot status-dot-neutral" aria-hidden="true"></span>
+            Environment
+          </button>
+        </div>
+      </header>
+
+      <section id="history-panel" class="collapsible-panel" hidden>
+        <div class="panel-header">
+          <div>
+            <h2 class="section-title">Opt-in Local History</h2>
+            <p class="panel-note">
+              By default, runs stay in memory and are cleared when you quit. Enable local history only if you want
+              completed runs restored after restarting the app.
+            </p>
+          </div>
+          <div class="panel-actions">
+            <button id="delete-history-btn" type="button" class="btn btn-danger btn-sm">
+              Delete Local History
+            </button>
+            <button id="cancel-delete-history-btn" type="button" class="btn btn-secondary btn-sm" hidden>
+              Cancel
+            </button>
+          </div>
+        </div>
+
+        <div class="inline-alert inline-alert-warn history-warning" role="note">
+          <strong>Secrets warning:</strong> Saved commands and outputs may contain API keys, tokens, passwords, or
+          private file paths. They are written locally on this Mac only when opt-in history is enabled.
+        </div>
+
+        <div class="history-controls">
+          <label class="toggle-label" for="history-enabled-checkbox">
+            <input id="history-enabled-checkbox" type="checkbox" />
+            <span>Save completed runs to local disk (opt-in)</span>
+          </label>
+          <span id="history-status-text" class="history-status-text"></span>
+        </div>
+        <div id="history-path-text" class="history-path-text"></div>
+      </section>
+
+      <section id="env-panel" class="collapsible-panel" hidden>
+        <div class="panel-header">
+          <div>
+            <h2 class="section-title">Environment &amp; Safety Notes</h2>
+            <p class="panel-note">
+              Commands run directly with your macOS user permissions — reviewing a command is not sandboxing it.
+              GUI-launched apps may inherit a different <code>PATH</code> than Terminal and cannot see shell
+              variables set only in an open Terminal session.
+            </p>
+          </div>
+          <div class="panel-actions">
+            <button id="env-refresh-btn" type="button" class="btn btn-secondary btn-sm">Refresh PATH Check</button>
+            <button id="env-insert-cmd-btn" type="button" class="btn btn-secondary btn-sm">
+              Insert Version Check Command
+            </button>
+          </div>
+        </div>
+        <div id="env-tools" class="env-tools"></div>
+        <details class="env-path-details">
+          <summary>Inherited PATH entries</summary>
+          <pre id="env-path-list" class="env-path-list"></pre>
+        </details>
+      </section>
+
+      <section id="find-bar" class="find-bar" aria-label="Find in selected run" hidden>
+        <div class="find-bar-inner">
+          <span id="find-target-label" class="find-target-label">Selected run</span>
+          <input
+            id="find-input"
+            type="search"
+            class="find-input"
+            placeholder="Find in selected run output (e.g. DOI, error, filename)…"
+            spellcheck="false"
+            autocomplete="off"
+          />
+          <button
+            id="find-case-btn"
+            type="button"
+            class="btn btn-secondary btn-sm"
+            aria-pressed="false"
+            title="Toggle case sensitivity"
+          >
+            Aa
+          </button>
+          <span id="find-count" class="find-count">0 matches</span>
+          <button id="find-prev-btn" type="button" class="btn btn-secondary btn-sm" disabled title="Previous match (Shift+Enter)">
+            Prev
+          </button>
+          <button id="find-next-btn" type="button" class="btn btn-secondary btn-sm" disabled title="Next match (Enter)">
+            Next
+          </button>
+          <button id="find-close-btn" type="button" class="btn btn-ghost btn-sm" title="Close search (Esc)">
+            Close
+          </button>
+        </div>
+      </section>
+
+      <main class="main-layout">
+        <section class="composer-card" aria-label="Command editor">
+          <div class="cwd-row">
+            <label class="field-label" for="cwd-display">Working directory</label>
+            <div class="cwd-controls">
+              <button id="choose-folder-btn" type="button" class="btn btn-secondary">Choose Folder…</button>
+              <div id="cwd-display" class="cwd-display cwd-empty" tabindex="0">No folder selected</div>
+            </div>
+          </div>
+
+          <div class="editor-row">
+            <div class="editor-header">
+              <label class="field-label" for="command-input">Command or multiline shell script</label>
+              <span class="hint-text">Pasting or changing folders never runs anything. Editor clears automatically after Run starts.</span>
+            </div>
+            <textarea
+              id="command-input"
+              class="command-input"
+              rows="5"
+              spellcheck="false"
+              autocomplete="off"
+              autocorrect="off"
+              autocapitalize="off"
+              placeholder="Paste a command or multiline shell script here. Review the full command and working directory, then click Run."
+            ></textarea>
+          </div>
+
+          <div class="action-bar">
+            <div class="action-buttons">
+              <button id="run-btn" type="button" class="btn btn-primary" disabled>Run</button>
+              <button id="stop-btn" type="button" class="btn btn-danger" disabled>Stop</button>
+              <button id="clear-editor-btn" type="button" class="btn btn-ghost">Clear Editor</button>
+            </div>
+            <div id="composer-status" class="composer-status" role="status" aria-live="polite">
+              Choose a working directory and paste a command, then click Run.
+            </div>
+          </div>
+
+          <div id="composer-error" class="inline-alert inline-alert-error" role="alert" hidden></div>
+        </section>
+
+        <section class="runs-section" aria-label="Execution results">
+          <div class="runs-header">
+            <h2 class="section-title">
+              Runs
+              <span id="run-count" class="count-badge">0</span>
+            </h2>
+            <p class="runs-subtext">
+              Click any card to select it for <strong>⌘F</strong> search. <strong>Copy Output</strong> copies only
+              that run&apos;s captured output.
+            </p>
+          </div>
+
+          <div id="empty-runs-state" class="empty-state">
+            No runs yet. Choose a working directory, paste a command, review it, and click <strong>Run</strong>.
+          </div>
+
+          <div id="runs-list" class="runs-list"></div>
+        </section>
+      </main>
+    </div>
+
+    <script src="runUtils.js"></script>
+    <script src="renderer.js"></script>
+  </body>
+</html>

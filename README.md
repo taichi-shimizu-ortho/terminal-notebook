@@ -1,0 +1,117 @@
+# Terminal Notebook (macOS)
+
+A small, local-first macOS desktop app (Electron + Node.js) built to run shell commands copied from browser-based chat LLMs (such as Monica) one run at a time, keep each run's output isolated in its own card, search inside a single run's output, and copy **only** the result you need back to the clipboard.
+
+> **Current status:** Phase 1 (**Run and copy**) and Phase 2 (**Search and history**) are implemented. Phase 3 is documented below as a planned roadmap and is not yet implemented.
+
+---
+
+## Setup & Launch (macOS)
+
+### Prerequisites
+- macOS with `/bin/zsh`
+- Node.js 20+ and npm (`node -v`, `npm -v`)
+- `uv` is optional
+
+### Install & Run
+
+```bash
+npm install
+npm start
+```
+
+> If your environment routes HTTPS traffic through a proxy (or uses npm's `allow-scripts` policy) and Electron's binary was not downloaded automatically during `npm install`, run:
+> `NODE_USE_ENV_PROXY=1 node node_modules/electron/install.js`
+
+### Run Automated Tests
+
+```bash
+npm test
+```
+
+---
+
+## Everyday Workflow (Phases 1 & 2)
+
+1. Click **Choose Folder…** to pick a working directory using the native macOS folder picker.
+2. Paste a single command or multiline shell script into the plain-text editor.
+3. Review the full command and working directory, then click **Run**.
+   - Opening the app, pasting text, or changing folders **never** executes anything automatically.
+   - Once execution starts cleanly, the command editor clears automatically so it is ready for the next paste (the exact executed command stays visible in its run card).
+4. Inspect the result in its own card (command, working directory, status/exit code, and captured output).
+5. Copy back to your browser chat:
+   - **Copy Output** copies **only** that run's captured plain-text output — no prior runs, no UI labels, and no card metadata.
+   - **Copy Command + Output** copies both the command and captured output with explicit plain-text boundaries (`=== COMMAND ===` / `=== OUTPUT ===`).
+6. Search within a single run:
+   - Click any card to select it, then press **`Cmd+F`** (or click **Find** on the card / header).
+   - Search applies **only** to the selected run's output, showing match count (`current / total`) with **Prev** / **Next** (`Shift+Enter` / `Enter`, `Shift+Cmd+G` / `Cmd+G`) navigation and optional case sensitivity (`Aa`).
+7. Opt-in local history:
+   - History is **off by default** (in-memory only).
+   - Click **History** in the header to opt in to saving completed runs locally across restarts, or click **Delete Local History** to permanently delete saved history from disk and clear completed cards.
+
+---
+
+## Shell Behavior, Security & Limitations
+
+### How commands are executed
+- Commands are executed from the Electron main process using Node.js `child_process.spawn('/bin/zsh', ['-c', command], { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true })`.
+- The working directory is passed via `spawn`'s `cwd` option rather than interpolated into the shell script, so folders containing spaces, Japanese characters, or shell metacharacters work safely.
+- Only **one active run** is allowed at a time.
+- Both `stdout` and `stderr` are captured and attached to the active run. **Exact cross-stream ordering between `stdout` and `stderr` is not guaranteed** because OS pipe buffering delivers chunks independently.
+- A run card is finalized only after stdio streams close (`close` event). Launch failures (`Launch Error`), non-zero exit codes (`Exit <N>`), external signal termination (`Signal <SIG>`), and user-requested stops (`Stopped`) are reported distinctly.
+
+### Stopping a running command
+- Clicking **Stop** sends `SIGTERM` to the run's process group (`-pid`) so both `/bin/zsh` and ordinary child processes it spawned are terminated.
+- If the process group is still alive after 1.5 seconds (or if you click **Force Stop**), `SIGKILL` is sent to the process group.
+- **Limitation:** Child processes that explicitly detach into a new session or process group (for example via `setsid` or daemonizing helpers) may not be terminated by the process-group signal and must be stopped manually.
+
+### Output size limit & truncation
+- Captured output is capped at **512 KiB** (UTF-8 byte-safe boundary so multibyte characters are never split mid-character).
+- When output exceeds 512 KiB, the card displays a visible truncation warning banner.
+- **Copy Output** always copies the exact captured text shown in the card (without the truncation banner, search highlights, or any UI labels).
+
+### Opt-in local history & secrets warning
+- Local history is **disabled by default**. While disabled, nothing is written to `history.json`.
+- When enabled, completed runs (up to the most recent 100 runs) are saved locally inside Electron's `userData/terminal-notebook-data/history.json` with owner-only file permissions (`0600`).
+- **Secrets warning:** Commands and captured outputs may contain API keys, tokens, passwords, or private paths and are stored unencrypted on local disk when opt-in history is enabled. Use **History → Delete Local History** to remove the history file from disk at any time.
+
+### Out of scope
+- Interactive stdin prompts, PTY emulation, `sudo` password prompts, and full-screen terminal apps (`vim`, `less`, `top`, etc.) are out of scope. Standard input is closed (`stdio: 'ignore'`), and the app never answers prompts automatically.
+- No Monica API, browser automation, remote execution, telemetry, or automatic sharing.
+
+### Security, permissions, and `PATH` behavior
+- **User permissions:** Commands run with your normal macOS user account permissions. Reviewing a command in the editor is **not** sandboxing it.
+- **Renderer isolation:** The Electron window loads only local app files with `nodeIntegration: false`, `contextIsolation: true`, `sandbox: true`, a strict Content-Security-Policy, and blocked external navigation/new windows. Captured output and search highlights are rendered strictly via text and `<mark>` DOM nodes (never raw HTML).
+- **GUI `PATH` vs Terminal sessions:** Apps launched from Finder/Dock (GUI launch) may inherit a minimal `PATH` that differs from an interactive Terminal, and they cannot see environment variables exported only inside an existing Terminal session.
+- **Checking `node`, `npm`, and optional `uv`:** Click **Environment** in the top bar to see whether `node`, `npm`, and `uv` are found on the app's inherited `PATH` (read-only filesystem scan; executes no commands). You can also click **Insert Version Check Command** to paste a diagnostic snippet into the editor and run it manually. The app **never** modifies your shell startup files (such as `~/.zshrc`).
+
+---
+
+## Manual Verification Checklist (UI & Clipboard)
+
+Run `npm start` and verify each item manually:
+
+### Phase 1 checks
+- [ ] **No auto-run on paste / folder change:** Choose a folder, paste a multiline command, and confirm nothing executes until you click **Run**. Confirm the editor clears automatically once **Run** starts.
+- [ ] **Isolated Copy Output:** Run two commands with distinct outputs. Click **Copy Output** on the second card, paste into a text editor, and confirm the clipboard contains **only** the second run's captured output.
+- [ ] **Spaces & Japanese folder path:** Select a folder containing spaces and Japanese characters (e.g., `テスト フォルダ`), run `pwd`, and verify the card prints that exact folder path.
+- [ ] **UTF-8, stderr, nonzero exit, and Stop:** Verify Japanese/emoji output, stderr capture (`includes stderr`), non-zero exit badge, and stopping `sleep 30 & wait`.
+- [ ] **Long output stream & card isolation:** Run `node -e 'for (let i = 1; i <= 30000; i++) console.log("line " + i + " " + "x".repeat(40))'`, verify the truncation banner appears, the UI stays responsive, and a subsequent short command stays separate.
+
+### Phase 2 checks
+- [ ] **`Cmd+F` scoped to selected run:** Run two commands where only one (or both) contain a target string (e.g., a known DOI such as `10.1038/s41586-020-2649-2`). Select a card, press `Cmd+F`, and verify matches highlight **only** in the selected card with accurate `current / total` count and **Prev** / **Next** (`Shift+Enter` / `Enter`) navigation. Switch selection to the other card and confirm highlights move only to the newly selected card.
+- [ ] **Copy Command + Output vs Copy Output:** Click **Copy Command + Output** and confirm the clipboard has `=== COMMAND ===` and `=== OUTPUT ===` boundaries. Then click **Copy Output** and confirm it still copies **only** the output text.
+- [ ] **Opt-in local history + restart + delete:**
+  - Open **History**, confirm the secrets warning is visible and opt-in is initially off.
+  - Enable local history, run a long command containing a known DOI, quit the app (`Cmd+Q`), and launch `npm start` again.
+  - Confirm the same run reopens and `Cmd+F` finds that DOI inside it.
+  - Open **History**, click **Delete Local History → Confirm Delete History**, confirm the cards and disk file are cleared, and restart to verify nothing reappears.
+
+---
+
+## Roadmap (Planned — Not Yet Implemented)
+
+### Phase 3 — Everyday use
+- **Saved project folders & path insertion:** Save named working directory presets and provide a native file picker that inserts a shell-quoted path into the editor.
+- **Long-output performance:** Improve rendering/virtualization for very long outputs so the interface stays snappy even with higher capture limits.
+- **PTY support (conditional):** Revisit PTY emulation only if interactive commands become a real day-to-day requirement.
