@@ -90,8 +90,11 @@ test('Phase 2 acceptance: finds a known DOI in a long result and reopens that sa
     // Save to disk and check restrictive file permissions
     assert.equal(store1.saveRuns(runner1.listRuns()), true);
     assert.equal(fs.existsSync(store1.historyPath), true);
-    const stat = fs.statSync(store1.historyPath);
-    assert.equal(stat.mode & 0o777, 0o600);
+    if (process.platform !== 'win32') {
+      // Windows has no POSIX mode bits; the file inherits the ACL of the user's profile folder.
+      const stat = fs.statSync(store1.historyPath);
+      assert.equal(stat.mode & 0o777, 0o600);
+    }
 
     // Session 2 (simulated app restart): reopen same run from disk
     const store2 = new HistoryStore({ dataDir });

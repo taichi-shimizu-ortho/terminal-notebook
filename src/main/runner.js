@@ -1,10 +1,11 @@
 'use strict';
 
 const { EventEmitter } = require('node:events');
-const { spawn } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
+const path = require('node:path');
 const { StringDecoder } = require('node:string_decoder');
+const { getEnvValue, resolveShellProfile } = require('./shellProfile');
 
-const DEFAULT_SHELL = '/bin/zsh';
 const DEFAULT_MAX_OUTPUT_BYTES = 512 * 1024; // 512 KiB
 const DEFAULT_STOP_GRACE_MS = 1500;
 
@@ -30,6 +31,24 @@ function serializeRun(run) {
     hasStderr: run.hasStderr,
     maxOutputBytes: run.maxOutputBytes,
   };
+}
+
+// Windows has no process groups or SIGTERM equivalent for console programs, so the process tree is
+// always force-terminated. taskkill is addressed by absolute path so PATH cannot redirect it.
+function killWindowsProcessTree(child, { sync = false } = {}) {
+  if (!child || typeof child.pid !== 'number' || child.exitCode !== null) {
+    return;
+  }
+  const systemRoot = getEnvValue(process.env, 'SystemRoot') || 'C:\\Windows';
+  const taskkill = path.join(systemRoot, 'System32', 'taskkill.exe');
+  const args = ['/PID', String(child.pid), '/T', '/F'];
+  const options = { stdio: 'ignore', windowsHide: true };
+  if (sync) {
+    spawnSync(taskkill, args, { ...options, timeout: 3000 });
+    return;
+  }
+  // If taskkill itself cannot start, at least terminate the shell.
+  spawn(taskkill, args, options).once('error', () => child.kill());
 }
 
 function signalProcessGroup(child, signal) {
@@ -58,8 +77,6 @@ function signalProcessGroup(child, signal) {
 class CommandRunner extends EventEmitter {
   constructor(options = {}) {
     super();
-    this.shell = options.shell || DEFAULT_SHELL;
-    this.shellArgs = Array.isArray(options.shellArgs) ? [...options.shellArgs] : ['-c'];
     this.maxOutputBytes =
       typeof options.maxOutputBytes === 'number' && options.maxOutputBytes > 0
         ? Math.floor(options.maxOutputBytes)
@@ -69,6 +86,8 @@ class CommandRunner extends EventEmitter {
         ? options.stopGraceMs
         : DEFAULT_STOP_GRACE_MS;
     this.env = options.env || process.env;
+    this.profile = options.profile || resolveShellProfile({ env: this.env });
+    this.shell = this.profile.shell;
 
     this._counter = 0;
     this._active = null;
@@ -270,11 +289,12 @@ class CommandRunner extends EventEmitter {
     };
 
     try {
-      child = spawn(this.shell, [...this.shellArgs, command], {
+      const launch = this.profile.buildLaunch(command, this.env);
+      child = spawn(this.shell, launch.args, {
+        ...launch.options,
         cwd,
-        env: { ...this.env },
+        env: launch.env,
         stdio: ['ignore', 'pipe', 'pipe'],
-        detached: true,
       });
     } catch (err) {
       const snapshot = serializeRun(run);
@@ -350,6 +370,23 @@ class CommandRunner extends EventEmitter {
     const alreadyRequested = run.stopRequested;
     run.stopRequested = true;
 
+    if (this.profile.platform === 'win32') {
+      killWindowsProcessTree(child);
+      if (!alreadyRequested) {
+        // A process that escaped the tree can keep the pipes open forever. Close our ends once the
+        // shell is gone so the run still finalizes and the next command can start.
+        const timer = setInterval(() => {
+          if (child.exitCode !== null || child.signalCode !== null) {
+            child.stdout.destroy();
+            child.stderr.destroy();
+          }
+        }, this.stopGraceMs);
+        timer.unref();
+        setKillTimer(timer);
+      }
+      return { stopped: true, id: run.id, signal: 'SIGKILL' };
+    }
+
     signalProcessGroup(child, alreadyRequested ? 'SIGKILL' : 'SIGTERM');
 
     if (!alreadyRequested) {
@@ -377,7 +414,12 @@ class CommandRunner extends EventEmitter {
     }
     const { run, child } = this._active;
     run.stopRequested = true;
-    signalProcessGroup(child, 'SIGKILL');
+    if (this.profile.platform === 'win32') {
+      // Synchronous: the app is quitting and must not leave the command running.
+      killWindowsProcessTree(child, { sync: true });
+    } else {
+      signalProcessGroup(child, 'SIGKILL');
+    }
     this._active = null;
   }
 }
@@ -398,7 +440,6 @@ function formatSpawnError(err, shell, cwd) {
 
 module.exports = {
   CommandRunner,
-  DEFAULT_SHELL,
   DEFAULT_MAX_OUTPUT_BYTES,
   DEFAULT_STOP_GRACE_MS,
 };

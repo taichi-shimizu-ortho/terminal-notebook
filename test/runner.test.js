@@ -7,6 +7,14 @@ const os = require('node:os');
 const path = require('node:path');
 const { CommandRunner } = require('../src/main/runner');
 
+const isWindows = process.platform === 'win32';
+const EOL = isWindows ? '\r\n' : '\n';
+
+// The app runs zsh on macOS and PowerShell on Windows, so each scenario needs both spellings.
+function forShell(zsh, powershell) {
+  return isWindows ? powershell : zsh;
+}
+
 function waitForFinalized(runner, runId, timeoutMs = 10000) {
   return new Promise((resolve, reject) => {
     const existing = runner.getRun(runId);
@@ -53,10 +61,10 @@ test('runs a multiline script and isolates outputs across separate runs', async 
 
   assert.equal(firstDone.status, 'completed');
   assert.equal(firstDone.exitCode, 0);
-  assert.equal(firstDone.output, 'first line 1\nfirst line 2\n');
+  assert.equal(firstDone.output, `first line 1${EOL}first line 2${EOL}`);
 
   const second = runner.start({
-    command: 'printf "only-second-output"',
+    command: forShell('printf "only-second-output"', '[Console]::Write("only-second-output")'),
     cwd,
   });
   const secondDone = await waitForFinalized(runner, second.id);
@@ -76,7 +84,7 @@ test('supports working directories with spaces, Japanese characters, and shell m
 
   try {
     const runner = new CommandRunner();
-    const run = runner.start({ command: 'pwd', cwd: trickyDir });
+    const run = runner.start({ command: forShell('pwd', 'echo $PWD.ProviderPath'), cwd: trickyDir });
     const done = await waitForFinalized(runner, run.id);
 
     assert.equal(done.status, 'completed');
@@ -90,7 +98,10 @@ test('supports working directories with spaces, Japanese characters, and shell m
 test('captures UTF-8 output and stderr', async () => {
   const runner = new CommandRunner();
   const run = runner.start({
-    command: 'echo "日本語テスト 🚀"\necho "stderrメッセージ" >&2',
+    command: forShell(
+      'echo "日本語テスト 🚀"\necho "stderrメッセージ" >&2',
+      'echo "日本語テスト 🚀"\n[Console]::Error.WriteLine("stderrメッセージ")',
+    ),
     cwd: os.tmpdir(),
   });
   const done = await waitForFinalized(runner, run.id);
@@ -107,7 +118,10 @@ test('distinguishes nonzero exit, signal termination, and launch failure', async
 
   // 1. Nonzero exit
   const nonzero = runner.start({
-    command: 'echo "about to fail" >&2; exit 42',
+    command: forShell(
+      'echo "about to fail" >&2; exit 42',
+      '[Console]::Error.WriteLine("about to fail"); exit 42',
+    ),
     cwd: os.tmpdir(),
   });
   const nonzeroDone = await waitForFinalized(runner, nonzero.id);
@@ -116,14 +130,19 @@ test('distinguishes nonzero exit, signal termination, and launch failure', async
   assert.equal(nonzeroDone.signal, null);
   assert.match(nonzeroDone.output, /about to fail/);
 
-  // 2. Signal termination
+  // 2. Signal termination (Windows has no signals; an external kill is an ordinary nonzero exit)
   const signaled = runner.start({
-    command: 'kill -9 $$',
+    command: forShell('kill -9 $$', 'Stop-Process -Id $PID -Force'),
     cwd: os.tmpdir(),
   });
   const signaledDone = await waitForFinalized(runner, signaled.id);
-  assert.equal(signaledDone.status, 'signaled');
-  assert.equal(signaledDone.signal, 'SIGKILL');
+  if (isWindows) {
+    assert.equal(signaledDone.status, 'failed');
+    assert.notEqual(signaledDone.exitCode, 0);
+  } else {
+    assert.equal(signaledDone.status, 'signaled');
+    assert.equal(signaledDone.signal, 'SIGKILL');
+  }
 
   // 3. Launch failure (non-existent cwd)
   const missingCwd = path.join(os.tmpdir(), `tn-does-not-exist-${Date.now()}`);
@@ -160,16 +179,24 @@ test('allows only one active run at a time', async () => {
 test('Stop terminates a long-running command and its ordinary child processes', async () => {
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-stop-'));
   const pidFile = path.join(tempDir, 'child.pid');
+  // Windows only: a grandchild of the shell (PowerShell -> cmd -> node) that records its own PID.
+  fs.writeFileSync(
+    path.join(tempDir, 'child.js'),
+    'require("fs").writeFileSync("child.pid", String(process.pid)); setTimeout(() => {}, 30000);',
+  );
 
   try {
     const runner = new CommandRunner({ stopGraceMs: 400 });
     const run = runner.start({
-      command: `sleep 30 & echo $! > "${pidFile}"; echo "STARTED"; wait`,
+      command: forShell(
+        `sleep 30 & echo $! > "${pidFile}"; echo "STARTED"; wait`,
+        'cmd /c "node child.js"',
+      ),
       cwd: tempDir,
     });
 
     // Wait until child pid is written and output confirms startup.
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + 10000;
     let childPid = null;
     while (Date.now() < deadline) {
       if (fs.existsSync(pidFile)) {
@@ -227,16 +254,19 @@ test('truncates long UTF-8 output cleanly without corrupting multibyte character
   const followUpDone = await waitForFinalized(runner, followUp.id);
   assert.equal(followUpDone.status, 'completed');
   assert.equal(followUpDone.truncated, false);
-  assert.equal(followUpDone.output, 'clean follow-up\n');
+  assert.equal(followUpDone.output, `clean follow-up${EOL}`);
 });
 
 test('does not hang on stdin prompts because stdin is ignored', async () => {
   const runner = new CommandRunner();
   const run = runner.start({
-    command: 'read -r answer || echo "stdin-closed"',
+    command: forShell(
+      'read -r answer || echo "stdin-closed"',
+      'try { Read-Host "answer" } catch { echo "stdin-closed" }',
+    ),
     cwd: os.tmpdir(),
   });
-  const done = await waitForFinalized(runner, run.id, 3000);
+  const done = await waitForFinalized(runner, run.id);
 
   assert.equal(done.status, 'completed');
   assert.equal(done.output.trim(), 'stdin-closed');

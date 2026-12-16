@@ -1,7 +1,7 @@
 {
   "name": "terminal-notebook",
   "version": "0.1.0",
-  "description": "Local-first macOS desktop app for running single shell commands and copying isolated output",
+  "description": "Local-first macOS and Windows desktop app for running single shell commands and copying isolated output",
   "private": true,
   "main": "src/main/index.js",
   "scripts": {

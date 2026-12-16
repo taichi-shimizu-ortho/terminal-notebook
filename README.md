@@ -1,15 +1,15 @@
-# Terminal Notebook (macOS)
+# Terminal Notebook (macOS / Windows)
 
-A small, local-first macOS desktop app (Electron + Node.js) built to run shell commands copied from browser-based chat LLMs (such as Monica) one run at a time, keep each run's output isolated in its own card, search inside a single run's output, and copy **only** the result you need back to the clipboard.
+A small, local-first macOS and Windows desktop app (Electron + Node.js) built to run shell commands copied from browser-based chat LLMs (such as Monica) one run at a time, keep each run's output isolated in its own card, search inside a single run's output, and copy **only** the result you need back to the clipboard.
 
 > **Current status:** Phase 1 (**Run and copy**) and Phase 2 (**Search and history**) are implemented. Phase 3 is documented below as a planned roadmap and is not yet implemented.
 
 ---
 
-## Setup & Launch (macOS)
+## Setup & Launch
 
 ### Prerequisites
-- macOS with `/bin/zsh`
+- macOS with `/bin/zsh`, or Windows 10/11 with PowerShell (PowerShell 7 is used when installed, otherwise the built-in Windows PowerShell 5.1)
 - Node.js 20+ and npm (`node -v`, `npm -v`)
 - `uv` is optional
 
@@ -22,6 +22,8 @@ npm start
 
 > If your environment routes HTTPS traffic through a proxy (or uses npm's `allow-scripts` policy) and Electron's binary was not downloaded automatically during `npm install`, run:
 > `NODE_USE_ENV_PROXY=1 node node_modules/electron/install.js`
+>
+> In PowerShell: `$env:NODE_USE_ENV_PROXY=1; node node_modules/electron/install.js`
 
 ### Run Automated Tests
 
@@ -33,7 +35,7 @@ npm test
 
 ## Everyday Workflow (Phases 1 & 2)
 
-1. Click **Choose Folder…** to pick a working directory using the native macOS folder picker.
+1. Click **Choose Folder…** to pick a working directory using the native folder picker.
 2. Paste a single command or multiline shell script into the plain-text editor.
 3. Review the full command and working directory, then click **Run**.
    - Opening the app, pasting text, or changing folders **never** executes anything automatically.
@@ -43,7 +45,7 @@ npm test
    - **Copy Output** copies **only** that run's captured plain-text output — no prior runs, no UI labels, and no card metadata.
    - **Copy Command + Output** copies both the command and captured output with explicit plain-text boundaries (`=== COMMAND ===` / `=== OUTPUT ===`).
 6. Search within a single run:
-   - Click any card to select it, then press **`Cmd+F`** (or click **Find** on the card / header).
+   - Click any card to select it, then press **`Cmd+F`** (`Ctrl+F` on Windows; or click **Find** on the card / header).
    - Search applies **only** to the selected run's output, showing match count (`current / total`) with **Prev** / **Next** (`Shift+Enter` / `Enter`, `Shift+Cmd+G` / `Cmd+G`) navigation and optional case sensitivity (`Aa`).
 7. Opt-in local history:
    - History is **off by default** (in-memory only).
@@ -54,13 +56,23 @@ npm test
 ## Shell Behavior, Security & Limitations
 
 ### How commands are executed
-- Commands are executed from the Electron main process using Node.js `child_process.spawn('/bin/zsh', ['-c', command], { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true })`.
+- On macOS, commands are executed from the Electron main process using Node.js `child_process.spawn('/bin/zsh', ['-c', command], { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true })`.
 - The working directory is passed via `spawn`'s `cwd` option rather than interpolated into the shell script, so folders containing spaces, Japanese characters, or shell metacharacters work safely.
 - Only **one active run** is allowed at a time.
 - Both `stdout` and `stderr` are captured and attached to the active run. **Exact cross-stream ordering between `stdout` and `stderr` is not guaranteed** because OS pipe buffering delivers chunks independently.
 - A run card is finalized only after stdio streams close (`close` event). Launch failures (`Launch Error`), non-zero exit codes (`Exit <N>`), external signal termination (`Signal <SIG>`), and user-requested stops (`Stopped`) are reported distinctly.
 
-### Stopping a running command
+### Windows differences
+- **Commands are PowerShell, not zsh/bash.** Paste PowerShell commands; a zsh/bash script will generally not work. The shell in use is shown in the header. `&&` and `||` need PowerShell 7.
+- PowerShell runs with `-NoProfile -NonInteractive`, so aliases and functions from your profile are not available and prompts fail instead of waiting. The app does not change your execution policy: if it is `Restricted`, use `npm.cmd` instead of `npm`.
+- The command is passed to PowerShell through a temporary environment variable that is removed before your command runs. It is not written to disk.
+- Output is captured as UTF-8. `PYTHONIOENCODING=utf-8` is set for the command unless you already define it, because Python otherwise uses the legacy code page (such as cp932) for piped output. Other programs that always write a legacy code page may still appear garbled.
+- The exit code is that of the last command, as in zsh. A failed cmdlet or an uncaught error reports `Exit 1`.
+- PowerShell itself discards table output it has not printed yet when a script calls `exit` (for example `pwd; exit 3`). Wide tables are cut to about 120 columns; use `Format-List` or `Out-String -Width 400` for full values.
+- **Stop** force-terminates the process tree immediately with `taskkill /T /F`; Windows has no `SIGTERM` equivalent for console programs, so they get no chance to clean up. A process whose parent has already exited is not found and must be stopped manually.
+- Windows has no signals, so a command killed from outside is shown as `Exit <N>`, not `Signal <SIG>`.
+
+### Stopping a running command (macOS)
 - Clicking **Stop** sends `SIGTERM` to the run's process group (`-pid`) so both `/bin/zsh` and ordinary child processes it spawned are terminated.
 - If the process group is still alive after 1.5 seconds (or if you click **Force Stop**), `SIGKILL` is sent to the process group.
 - **Limitation:** Child processes that explicitly detach into a new session or process group (for example via `setsid` or daemonizing helpers) may not be terminated by the process-group signal and must be stopped manually.
@@ -72,7 +84,7 @@ npm test
 
 ### Opt-in local history & secrets warning
 - Local history is **disabled by default**. While disabled, nothing is written to `history.json`.
-- When enabled, completed runs (up to the most recent 100 runs) are saved locally inside Electron's `userData/terminal-notebook-data/history.json` with owner-only file permissions (`0600`).
+- When enabled, completed runs (up to the most recent 100 runs) are saved locally inside Electron's `userData/terminal-notebook-data/history.json` with owner-only file permissions (`0600`). On Windows the file is protected by the access permissions of your user profile folder instead.
 - **Secrets warning:** Commands and captured outputs may contain API keys, tokens, passwords, or private paths and are stored unencrypted on local disk when opt-in history is enabled. Use **History → Delete Local History** to remove the history file from disk at any time.
 
 ### Out of scope
@@ -80,7 +92,7 @@ npm test
 - No Monica API, browser automation, remote execution, telemetry, or automatic sharing.
 
 ### Security, permissions, and `PATH` behavior
-- **User permissions:** Commands run with your normal macOS user account permissions. Reviewing a command in the editor is **not** sandboxing it.
+- **User permissions:** Commands run with your normal user account permissions. Reviewing a command in the editor is **not** sandboxing it.
 - **Renderer isolation:** The Electron window loads only local app files with `nodeIntegration: false`, `contextIsolation: true`, `sandbox: true`, a strict Content-Security-Policy, and blocked external navigation/new windows. Captured output and search highlights are rendered strictly via text and `<mark>` DOM nodes (never raw HTML).
 - **GUI `PATH` vs Terminal sessions:** Apps launched from Finder/Dock (GUI launch) may inherit a minimal `PATH` that differs from an interactive Terminal, and they cannot see environment variables exported only inside an existing Terminal session.
 - **Checking `node`, `npm`, and optional `uv`:** Click **Environment** in the top bar to see whether `node`, `npm`, and `uv` are found on the app's inherited `PATH` (read-only filesystem scan; executes no commands). You can also click **Insert Version Check Command** to paste a diagnostic snippet into the editor and run it manually. The app **never** modifies your shell startup files (such as `~/.zshrc`).
@@ -89,7 +101,7 @@ npm test
 
 ## Manual Verification Checklist (UI & Clipboard)
 
-Run `npm start` and verify each item manually:
+Run `npm start` and verify each item manually. The commands below are for macOS; on Windows use `Ctrl` instead of `Cmd`, and `Start-Sleep 30` instead of `sleep 30 & wait`:
 
 ### Phase 1 checks
 - [ ] **No auto-run on paste / folder change:** Choose a folder, paste a multiline command, and confirm nothing executes until you click **Run**. Confirm the editor clears automatically once **Run** starts.

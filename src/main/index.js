@@ -3,7 +3,7 @@
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, clipboard, dialog, ipcMain } = require('electron');
-const { CommandRunner, DEFAULT_SHELL } = require('./runner');
+const { CommandRunner } = require('./runner');
 const { checkEnvironment } = require('./envCheck');
 const { HistoryStore } = require('./historyStore');
 
@@ -48,7 +48,7 @@ function getBrowserWindowOptions(preloadPath) {
 
 let mainWindow = null;
 let historyStore = null;
-const runner = new CommandRunner({ shell: DEFAULT_SHELL });
+const runner = new CommandRunner();
 
 function sendRunEvent(type, payload) {
   if (mainWindow && !mainWindow.isDestroyed()) {
@@ -116,11 +116,12 @@ function registerIpcHandlers() {
       throw new Error('Unauthorized IPC sender.');
     }
     return {
+      platform: process.platform,
       shell: runner.shell,
       maxOutputBytes: runner.maxOutputBytes,
       activeRunId: runner.getActiveRunId(),
       runs: runner.listRuns(),
-      environment: checkEnvironment(process.env, runner.shell),
+      environment: checkEnvironment(process.env, runner.profile),
       history: historyStore ? historyStore.getStatus() : null,
     };
   });
@@ -129,7 +130,7 @@ function registerIpcHandlers() {
     if (!isTrustedSender(event, mainWindow)) {
       throw new Error('Unauthorized IPC sender.');
     }
-    return checkEnvironment(process.env, runner.shell);
+    return checkEnvironment(process.env, runner.profile);
   });
 
   ipcMain.handle('tn:select-directory', async (event) => {

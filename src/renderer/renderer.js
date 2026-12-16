@@ -53,6 +53,7 @@
   };
 
   const state = {
+    isWindows: false,
     cwd: '',
     activeRunId: null,
     selectedRunId: null,
@@ -72,6 +73,19 @@
       highlightedRunId: null,
     },
   };
+
+  // index.html carries the macOS wording; swap it on Windows.
+  function applyPlatformText(platform) {
+    state.isWindows = platform === 'win32';
+    if (!state.isWindows) {
+      return;
+    }
+    els.findToggleBtn.textContent = 'Find (Ctrl+F)';
+    els.findToggleBtn.title = 'Find in selected run (Ctrl+F)';
+    for (const el of document.querySelectorAll('[data-windows-text]')) {
+      el.textContent = el.dataset.windowsText;
+    }
+  }
 
   function formatBytes(bytes) {
     if (!Number.isFinite(bytes) || bytes <= 0) {
@@ -159,7 +173,8 @@
       els.composerStatus.classList.remove('composer-status-warn');
       els.composerStatus.textContent = `Running ${seqLabel}… Only one command can run at a time.`;
       els.runBtn.title = 'Wait for the current command to finish or click Stop';
-      els.stopBtn.textContent = activeRun && activeRun.stopRequested ? 'Force Stop (SIGKILL)' : 'Stop';
+      const forceLabel = state.isWindows ? 'Force Stop' : 'Force Stop (SIGKILL)';
+      els.stopBtn.textContent = activeRun && activeRun.stopRequested ? forceLabel : 'Stop';
     } else if (!hasCwd) {
       els.composerStatus.classList.toggle('composer-status-warn', hasCommand);
       els.composerStatus.textContent = hasCommand
@@ -223,7 +238,8 @@
       return;
     }
 
-    els.shellPill.textContent = `${envInfo.shell} -c`;
+    els.shellPill.textContent = envInfo.shellLabel;
+    els.shellPill.title = envInfo.shell;
 
     const nodeOk = envInfo.tools?.node?.found;
     const npmOk = envInfo.tools?.npm?.found;
@@ -577,7 +593,7 @@
     cardFindBtn.type = 'button';
     cardFindBtn.className = 'btn btn-secondary btn-sm';
     cardFindBtn.textContent = 'Find';
-    cardFindBtn.title = 'Find in this run (Cmd+F)';
+    cardFindBtn.title = `Find in this run (${state.isWindows ? 'Ctrl' : 'Cmd'}+F)`;
     cardFindBtn.addEventListener('click', (e) => {
       e.stopPropagation();
       openFindBar(run.id);
@@ -1085,6 +1101,7 @@
     api.onRunEvent(handleRunEvent);
     try {
       const initial = await api.getInitialState();
+      applyPlatformText(initial.platform);
       renderEnvironment(initial.environment);
       renderHistoryStatus(initial.history);
       state.activeRunId = initial.activeRunId || null;
