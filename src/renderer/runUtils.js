@@ -52,10 +52,218 @@
     return matches;
   }
 
+  /**
+   * Determines whether a keydown event in the command editor should trigger Run.
+   * Plain Enter runs; Shift+Enter inserts a newline; modifier combos and IME
+   * composition confirmation do not run.
+   */
+  function shouldRunOnComposerKeydown(event) {
+    if (!event || event.key !== 'Enter') {
+      return false;
+    }
+    if (event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) {
+      return false;
+    }
+    if (event.isComposing || event.keyCode === 229) {
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Merges two newest-first command lists into one deduplicated newest-first list.
+   */
+  function mergeCommandHistory(primaryList, secondaryList, maxEntries = 5000) {
+    const seen = new Set();
+    const merged = [];
+    const lists = [primaryList, secondaryList];
+    for (const list of lists) {
+      if (!Array.isArray(list)) {
+        continue;
+      }
+      for (const item of list) {
+        if (typeof item !== 'string') {
+          continue;
+        }
+        const normalized = item.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n+$/, '');
+        if (normalized.trim().length === 0 || seen.has(normalized)) {
+          continue;
+        }
+        seen.add(normalized);
+        merged.push(normalized);
+        if (merged.length >= maxEntries) {
+          return merged;
+        }
+      }
+    }
+    return merged;
+  }
+
+  /**
+   * Finds history suggestions for either inline typing prediction ('predict') or
+   * reverse history search ('search', e.g. Ctrl+R).
+   * Entries are expected newest-first.
+   */
+  function findHistorySuggestions(entries, query, options = {}) {
+    const mode = options.mode === 'search' ? 'search' : 'predict';
+    const limit = typeof options.limit === 'number' && options.limit > 0 ? Math.floor(options.limit) : 8;
+    if (!Array.isArray(entries) || entries.length === 0) {
+      return { items: [], total: 0 };
+    }
+
+    const rawQuery = typeof query === 'string' ? query : '';
+    const trimmedQuery = rawQuery.trim();
+
+    if (mode === 'search') {
+      if (trimmedQuery.length === 0) {
+        const items = entries.slice(0, limit).map((text) => ({
+          text,
+          matchStart: -1,
+          matchEnd: -1,
+          matchType: 'recent',
+        }));
+        return { items, total: entries.length };
+      }
+
+      const needle = rawQuery.toLowerCase();
+      const matched = [];
+      for (let i = 0; i < entries.length; i += 1) {
+        const text = entries[i];
+        const idx = text.toLowerCase().indexOf(needle);
+        if (idx !== -1) {
+          matched.push({
+            text,
+            matchStart: idx,
+            matchEnd: idx + rawQuery.length,
+            matchType: idx === 0 ? 'prefix' : 'substring',
+          });
+        }
+      }
+      return {
+        items: matched.slice(0, limit),
+        total: matched.length,
+      };
+    }
+
+    // Predict mode
+    if (trimmedQuery.length === 0) {
+      return { items: [], total: 0 };
+    }
+
+    const needle = rawQuery.toLowerCase();
+    const prefixMatches = [];
+    const substringMatches = [];
+
+    for (let i = 0; i < entries.length; i += 1) {
+      const text = entries[i];
+      if (text === rawQuery) {
+        continue;
+      }
+      const lower = text.toLowerCase();
+      const idx = lower.indexOf(needle);
+      if (idx === 0) {
+        prefixMatches.push({
+          text,
+          matchStart: 0,
+          matchEnd: rawQuery.length,
+          matchType: 'prefix',
+        });
+      } else if (idx > 0) {
+        substringMatches.push({
+          text,
+          matchStart: idx,
+          matchEnd: idx + rawQuery.length,
+          matchType: 'substring',
+        });
+      }
+    }
+
+    const all = prefixMatches.concat(substringMatches);
+    return {
+      items: all.slice(0, limit),
+      total: all.length,
+    };
+  }
+
+  /**
+   * Extracts the shell token immediately preceding `cursorPos` for path completion.
+   * Respects double/single-quoted segments containing spaces.
+   */
+  function extractPathTokenAtCursor(text, cursorPos) {
+    const str = typeof text === 'string' ? text : '';
+    const pos = Math.max(0, Math.min(typeof cursorPos === 'number' ? cursorPos : str.length, str.length));
+    const lineStart = str.lastIndexOf('\n', pos - 1) + 1;
+    const lineBeforeCursor = str.slice(lineStart, pos);
+
+    let inQuote = '';
+    let tokenStartInLine = 0;
+    let hasPrecedingNonSpace = false;
+
+    for (let i = 0; i < lineBeforeCursor.length; i += 1) {
+      const ch = lineBeforeCursor[i];
+      if (inQuote) {
+        if (ch === inQuote) {
+          inQuote = '';
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        inQuote = ch;
+        continue;
+      }
+      if (ch === ' ' || ch === '\t' || ch === ';' || ch === '|' || ch === '&') {
+        if (i > tokenStartInLine || lineBeforeCursor.slice(0, i).trim().length > 0) {
+          hasPrecedingNonSpace = true;
+        }
+        tokenStartInLine = i + 1;
+      }
+    }
+
+    const start = lineStart + tokenStartInLine;
+    const token = str.slice(start, pos);
+    const isFirstWord = !hasPrecedingNonSpace;
+    const looksLikePath =
+      token.includes('/') ||
+      token.includes('\\') ||
+      token.startsWith('.') ||
+      token.startsWith('~') ||
+      token.startsWith('"') ||
+      token.startsWith("'") ||
+      /^[A-Za-z]:/.test(token);
+
+    return {
+      token,
+      start,
+      end: pos,
+      isFirstWord,
+      looksLikePath,
+    };
+  }
+
+  function isCursorOnFirstLine(text, cursorPos) {
+    if (typeof text !== 'string' || typeof cursorPos !== 'number' || cursorPos <= 0) {
+      return true;
+    }
+    return text.lastIndexOf('\n', cursorPos - 1) === -1;
+  }
+
+  function isCursorOnLastLine(text, cursorPos) {
+    if (typeof text !== 'string' || typeof cursorPos !== 'number') {
+      return true;
+    }
+    return text.indexOf('\n', cursorPos) === -1;
+  }
+
   return {
     COMMAND_HEADER,
     OUTPUT_HEADER,
     formatCommandAndOutput,
     findTextMatches,
+    shouldRunOnComposerKeydown,
+    mergeCommandHistory,
+    findHistorySuggestions,
+    extractPathTokenAtCursor,
+    isCursorOnFirstLine,
+    isCursorOnLastLine,
   };
 });

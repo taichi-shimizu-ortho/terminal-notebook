@@ -138,7 +138,7 @@
           <div class="editor-row">
             <div class="editor-header">
               <label class="field-label" for="command-input">Command or multiline shell script</label>
-              <span class="hint-text">Pasting or changing folders never runs anything. Editor clears automatically after Run starts.</span>
+              <span class="hint-text">Enter: Run · Shift+Enter: Newline · Tab/→: Complete · ↑↓ / Ctrl+R: History</span>
             </div>
             <textarea
               id="command-input"
@@ -148,18 +148,43 @@
               autocomplete="off"
               autocorrect="off"
               autocapitalize="off"
-              placeholder="Paste a command or multiline shell script here. Review the full command and working directory, then click Run."
+              placeholder="Paste or type a command. Enter to Run, Shift+Enter for newline, Tab for path/history completion, Ctrl+R for history search."
             ></textarea>
+            <div id="composer-assist" class="composer-assist" hidden>
+              <div class="assist-header">
+                <span id="assist-mode-label" class="assist-mode-label">History suggestions</span>
+                <input
+                  id="assist-search-input"
+                  type="search"
+                  class="assist-search-input"
+                  placeholder="Filter PSReadLine &amp; run history…"
+                  spellcheck="false"
+                  autocomplete="off"
+                  hidden
+                />
+                <span id="assist-count" class="assist-count"></span>
+                <button id="assist-close-btn" type="button" class="btn btn-ghost btn-xs" title="Close (Esc)">
+                  Esc
+                </button>
+              </div>
+              <div id="assist-list" class="assist-list" role="listbox" aria-label="Command suggestions"></div>
+              <div id="assist-footer" class="assist-footer">
+                Tab / → complete · ↑↓ select · Enter run/apply · Esc close
+              </div>
+            </div>
           </div>
 
           <div class="action-bar">
             <div class="action-buttons">
               <button id="run-btn" type="button" class="btn btn-primary" disabled>Run</button>
               <button id="stop-btn" type="button" class="btn btn-danger" disabled>Stop</button>
+              <button id="history-search-btn" type="button" class="btn btn-secondary" title="Search PSReadLine &amp; run history (Ctrl+R)">
+                History Search (Ctrl+R)
+              </button>
               <button id="clear-editor-btn" type="button" class="btn btn-ghost">Clear Editor</button>
             </div>
             <div id="composer-status" class="composer-status" role="status" aria-live="polite">
-              Choose a working directory and paste a command, then click Run.
+              Choose a working directory and paste a command, then press Enter or click Run.
             </div>
           </div>
 

@@ -7,6 +7,12 @@ const {
   OUTPUT_HEADER,
   formatCommandAndOutput,
   findTextMatches,
+  shouldRunOnComposerKeydown,
+  mergeCommandHistory,
+  findHistorySuggestions,
+  extractPathTokenAtCursor,
+  isCursorOnFirstLine,
+  isCursorOnLastLine,
 } = require('../src/renderer/runUtils');
 
 test('formatCommandAndOutput creates clear boundaries without mutating command or output', () => {
@@ -52,4 +58,90 @@ test('findTextMatches performs literal search for DOIs, punctuation, and case se
 
   assert.deepEqual(findTextMatches(text, ''), []);
   assert.deepEqual(findTextMatches(text, 'not-present'), []);
+});
+
+test('shouldRunOnComposerKeydown triggers only on plain non-composing Enter', () => {
+  assert.equal(shouldRunOnComposerKeydown({ key: 'Enter' }), true);
+  assert.equal(
+    shouldRunOnComposerKeydown({
+      key: 'Enter',
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      isComposing: false,
+      keyCode: 13,
+    }),
+    true,
+  );
+
+  // Shift+Enter inserts a newline instead of running
+  assert.equal(shouldRunOnComposerKeydown({ key: 'Enter', shiftKey: true }), false);
+
+  // Modifier combinations do not trigger plain Enter run
+  assert.equal(shouldRunOnComposerKeydown({ key: 'Enter', ctrlKey: true }), false);
+  assert.equal(shouldRunOnComposerKeydown({ key: 'Enter', metaKey: true }), false);
+  assert.equal(shouldRunOnComposerKeydown({ key: 'Enter', altKey: true }), false);
+
+  // IME composition confirmation must not run
+  assert.equal(shouldRunOnComposerKeydown({ key: 'Enter', isComposing: true }), false);
+  assert.equal(shouldRunOnComposerKeydown({ key: 'Enter', keyCode: 229 }), false);
+
+  // Non-Enter keys (including Ctrl+V paste) never trigger run
+  assert.equal(shouldRunOnComposerKeydown({ key: 'v', ctrlKey: true }), false);
+  assert.equal(shouldRunOnComposerKeydown({ key: 'a' }), false);
+  assert.equal(shouldRunOnComposerKeydown(null), false);
+});
+
+test('mergeCommandHistory and findHistorySuggestions rank prefix before substring and support search mode', () => {
+  const merged = mergeCommandHistory(['npm test\n', 'git status'], ['git status', 'uv run main.py', 'echo npm test']);
+  assert.deepEqual(merged, ['npm test', 'git status', 'uv run main.py', 'echo npm test']);
+
+  // Predict mode prioritizes prefix matches, excludes exact match
+  const predict = findHistorySuggestions(merged, 'npm', { mode: 'predict', limit: 5 });
+  assert.equal(predict.items.length, 2);
+  assert.equal(predict.items[0].text, 'npm test');
+  assert.equal(predict.items[0].matchType, 'prefix');
+  assert.equal(predict.items[1].text, 'echo npm test');
+  assert.equal(predict.items[1].matchType, 'substring');
+
+  const exactPredict = findHistorySuggestions(merged, 'npm test', { mode: 'predict', limit: 5 });
+  assert.equal(exactPredict.items.some((i) => i.text === 'npm test'), false);
+
+  // Search mode with empty query returns recent history
+  const recent = findHistorySuggestions(merged, '', { mode: 'search', limit: 2 });
+  assert.deepEqual(
+    recent.items.map((i) => i.text),
+    ['npm test', 'git status'],
+  );
+  assert.equal(recent.total, 4);
+});
+
+test('extractPathTokenAtCursor and line-position helpers parse tokens including quoted paths', () => {
+  const firstWord = extractPathTokenAtCursor('npm', 3);
+  assert.deepEqual(firstWord, {
+    token: 'npm',
+    start: 0,
+    end: 3,
+    isFirstWord: true,
+    looksLikePath: false,
+  });
+
+  const relPath = extractPathTokenAtCursor('.\\src', 5);
+  assert.equal(relPath.isFirstWord, true);
+  assert.equal(relPath.looksLikePath, true);
+
+  const quotedArg = extractPathTokenAtCursor('cd "my fol', 10);
+  assert.deepEqual(quotedArg, {
+    token: '"my fol',
+    start: 3,
+    end: 10,
+    isFirstWord: false,
+    looksLikePath: true,
+  });
+
+  assert.equal(isCursorOnFirstLine('line1\nline2', 3), true);
+  assert.equal(isCursorOnFirstLine('line1\nline2', 6), false);
+  assert.equal(isCursorOnLastLine('line1\nline2', 3), false);
+  assert.equal(isCursorOnLastLine('line1\nline2', 8), true);
 });

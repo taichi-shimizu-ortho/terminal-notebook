@@ -1,11 +1,15 @@
 'use strict';
 
+const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
 const { app, BrowserWindow, clipboard, dialog, ipcMain } = require('electron');
 const { CommandRunner } = require('./runner');
 const { checkEnvironment } = require('./envCheck');
 const { HistoryStore } = require('./historyStore');
+const { ShellHistoryStore } = require('./shellHistory');
+const { completePath } = require('./pathComplete');
 
 const RENDERER_INDEX_PATH = path.join(__dirname, '../renderer/index.html');
 const RENDERER_INDEX_URL = pathToFileURL(RENDERER_INDEX_PATH).href;
@@ -24,6 +28,28 @@ function isTrustedSender(event, mainWindow) {
     return false;
   }
   return event.senderFrame.url === RENDERER_INDEX_URL;
+}
+
+function resolveDefaultDialogPath(homeDir = os.homedir()) {
+  if (typeof homeDir !== 'string' || homeDir.trim().length === 0) {
+    return undefined;
+  }
+  const uvEnvsDir = path.join(homeDir, 'uv-envs');
+  try {
+    if (fs.statSync(uvEnvsDir).isDirectory()) {
+      return uvEnvsDir;
+    }
+  } catch {
+    // Fall back if ~/uv-envs does not exist.
+  }
+  try {
+    if (fs.statSync(homeDir).isDirectory()) {
+      return homeDir;
+    }
+  } catch {
+    // Let Electron fall back to the OS default.
+  }
+  return undefined;
 }
 
 function getBrowserWindowOptions(preloadPath) {
@@ -48,6 +74,7 @@ function getBrowserWindowOptions(preloadPath) {
 
 let mainWindow = null;
 let historyStore = null;
+const shellHistoryStore = new ShellHistoryStore();
 const runner = new CommandRunner();
 
 function sendRunEvent(type, payload) {
@@ -123,6 +150,7 @@ function registerIpcHandlers() {
       runs: runner.listRuns(),
       environment: checkEnvironment(process.env, runner.profile),
       history: historyStore ? historyStore.getStatus() : null,
+      shellHistory: shellHistoryStore.readEntries(),
     };
   });
 
@@ -133,14 +161,40 @@ function registerIpcHandlers() {
     return checkEnvironment(process.env, runner.profile);
   });
 
+  ipcMain.handle('tn:get-shell-history', (event) => {
+    if (!isTrustedSender(event, mainWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    return shellHistoryStore.readEntries();
+  });
+
+  ipcMain.handle('tn:complete-path', (event, request) => {
+    if (!isTrustedSender(event, mainWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (!request || typeof request !== 'object') {
+      throw new Error('Invalid path completion request.');
+    }
+    const { cwd, token } = request;
+    if (typeof cwd !== 'string' || typeof token !== 'string') {
+      throw new Error('cwd and token must be strings.');
+    }
+    return completePath({ cwd, token });
+  });
+
   ipcMain.handle('tn:select-directory', async (event) => {
     if (!isTrustedSender(event, mainWindow)) {
       throw new Error('Unauthorized IPC sender.');
     }
-    const result = await dialog.showOpenDialog(mainWindow, {
+    const defaultPath = resolveDefaultDialogPath();
+    const dialogOptions = {
       title: 'Choose Working Directory',
       properties: ['openDirectory'],
-    });
+    };
+    if (defaultPath) {
+      dialogOptions.defaultPath = defaultPath;
+    }
+    const result = await dialog.showOpenDialog(mainWindow, dialogOptions);
     if (result.canceled || !Array.isArray(result.filePaths) || result.filePaths.length === 0) {
       return { canceled: true, path: null };
     }
@@ -161,7 +215,11 @@ function registerIpcHandlers() {
     if (typeof cwd !== 'string' || cwd.trim().length === 0) {
       throw new Error('Please choose a working directory before clicking Run.');
     }
-    return runner.start({ command, cwd });
+    const run = runner.start({ command, cwd });
+    if (run && run.status !== 'launch_error') {
+      shellHistoryStore.appendCommand(command);
+    }
+    return run;
   });
 
   ipcMain.handle('tn:stop-run', (event, runId) => {
@@ -243,6 +301,7 @@ app.on('window-all-closed', () => {
 module.exports = {
   RENDERER_INDEX_PATH,
   RENDERER_INDEX_URL,
+  resolveDefaultDialogPath,
   getBrowserWindowOptions,
   isTrustedSender,
 };

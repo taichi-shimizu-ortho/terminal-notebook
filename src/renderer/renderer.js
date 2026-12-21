@@ -42,8 +42,16 @@
     chooseFolderBtn: document.getElementById('choose-folder-btn'),
     cwdDisplay: document.getElementById('cwd-display'),
     commandInput: document.getElementById('command-input'),
+    composerAssist: document.getElementById('composer-assist'),
+    assistModeLabel: document.getElementById('assist-mode-label'),
+    assistSearchInput: document.getElementById('assist-search-input'),
+    assistCount: document.getElementById('assist-count'),
+    assistCloseBtn: document.getElementById('assist-close-btn'),
+    assistList: document.getElementById('assist-list'),
+    assistFooter: document.getElementById('assist-footer'),
     runBtn: document.getElementById('run-btn'),
     stopBtn: document.getElementById('stop-btn'),
+    historySearchBtn: document.getElementById('history-search-btn'),
     clearEditorBtn: document.getElementById('clear-editor-btn'),
     composerStatus: document.getElementById('composer-status'),
     composerError: document.getElementById('composer-error'),
@@ -56,6 +64,7 @@
     isWindows: false,
     cwd: '',
     activeRunId: null,
+    startingRun: false,
     selectedRunId: null,
     environment: null,
     history: null,
@@ -64,6 +73,25 @@
     cards: new Map(), // runId -> DOM refs
     pendingOutputRender: new Set(),
     rafScheduled: false,
+    shellHistory: [],
+    sessionCommands: [],
+    commandHistory: [],
+    suppressNextPredictOnPaste: false,
+    tabRequestSeq: 0,
+    assist: {
+      open: false,
+      mode: null, // 'predict' | 'search' | 'path' | null
+      items: [],
+      total: 0,
+      activeIndex: -1,
+      pathRange: null,
+    },
+    historyBrowse: {
+      active: false,
+      draft: '',
+      matches: [],
+      index: -1,
+    },
     find: {
       open: false,
       query: '',
@@ -159,6 +187,450 @@
     els.composerError.textContent = message;
   }
 
+  function rebuildMergedCommandHistory() {
+    const runCommandsNewestFirst = Array.from(state.runs.values())
+      .reverse()
+      .map((run) => run.command);
+    const primary = utils.mergeCommandHistory(state.sessionCommands, runCommandsNewestFirst);
+    state.commandHistory = utils.mergeCommandHistory(primary, state.shellHistory);
+  }
+
+  function recordExecutedCommand(command) {
+    if (typeof command !== 'string' || command.trim().length === 0) {
+      return;
+    }
+    const normalized = command.replace(/\r\n/g, '\n').replace(/\r/g, '\n').replace(/\n+$/, '');
+    state.sessionCommands = [
+      normalized,
+      ...state.sessionCommands.filter((entry) => entry !== normalized),
+    ].slice(0, 500);
+    rebuildMergedCommandHistory();
+  }
+
+  async function refreshShellHistory() {
+    if (typeof api.getShellHistory !== 'function') {
+      return;
+    }
+    try {
+      const res = await api.getShellHistory();
+      if (res && Array.isArray(res.entries)) {
+        state.shellHistory = res.entries;
+        rebuildMergedCommandHistory();
+        if (state.assist.open && state.assist.mode === 'search') {
+          updateSearchAssist(els.assistSearchInput.value, { preserveIndex: true });
+        }
+      }
+    } catch {
+      // Best-effort sync; do not disrupt typing.
+    }
+  }
+
+  function resetHistoryBrowse() {
+    state.historyBrowse.active = false;
+    state.historyBrowse.draft = '';
+    state.historyBrowse.matches = [];
+    state.historyBrowse.index = -1;
+  }
+
+  function closeAssist() {
+    state.assist.open = false;
+    state.assist.mode = null;
+    state.assist.items = [];
+    state.assist.total = 0;
+    state.assist.activeIndex = -1;
+    state.assist.pathRange = null;
+    els.composerAssist.hidden = true;
+    els.assistSearchInput.hidden = true;
+    els.assistList.textContent = '';
+  }
+
+  function setComposerValue(text, cursorPos) {
+    els.commandInput.value = text;
+    const pos = typeof cursorPos === 'number' ? cursorPos : text.length;
+    els.commandInput.setSelectionRange(pos, pos);
+    showComposerError('');
+    updateComposerControls();
+  }
+
+  function applyAssistItem(item) {
+    if (!item) {
+      return;
+    }
+    if (state.assist.mode === 'path' && state.assist.pathRange) {
+      const { start, end } = state.assist.pathRange;
+      const current = els.commandInput.value;
+      const inserted = item.insertText;
+      const next = `${current.slice(0, start)}${inserted}${current.slice(end)}`;
+      resetHistoryBrowse();
+      closeAssist();
+      setComposerValue(next, start + inserted.length);
+      els.commandInput.focus();
+      return;
+    }
+
+    if (typeof item.text === 'string') {
+      resetHistoryBrowse();
+      closeAssist();
+      setComposerValue(item.text, item.text.length);
+      els.commandInput.focus();
+    }
+  }
+
+  function buildHighlightedTextFragment(displayText, matchStart, matchEnd) {
+    const fragment = document.createDocumentFragment();
+    if (
+      typeof matchStart === 'number' &&
+      typeof matchEnd === 'number' &&
+      matchStart >= 0 &&
+      matchEnd > matchStart &&
+      matchStart < displayText.length
+    ) {
+      const clampedEnd = Math.min(matchEnd, displayText.length);
+      if (matchStart > 0) {
+        fragment.append(document.createTextNode(displayText.slice(0, matchStart)));
+      }
+      const mark = document.createElement('mark');
+      mark.textContent = displayText.slice(matchStart, clampedEnd);
+      fragment.append(mark);
+      if (clampedEnd < displayText.length) {
+        fragment.append(document.createTextNode(displayText.slice(clampedEnd)));
+      }
+      return fragment;
+    }
+    fragment.append(document.createTextNode(displayText));
+    return fragment;
+  }
+
+  function renderAssistPopup() {
+    if (!state.assist.open) {
+      els.composerAssist.hidden = true;
+      return;
+    }
+
+    const mode = state.assist.mode;
+    els.composerAssist.hidden = false;
+    els.assistSearchInput.hidden = mode !== 'search';
+
+    if (mode === 'search') {
+      els.assistModeLabel.textContent = 'History Search (Ctrl+R)';
+      els.assistCount.textContent = `${state.assist.items.length} / ${state.assist.total}`;
+      els.assistFooter.textContent = '↑↓ / Ctrl+R select · Enter / Tab insert (no auto-run) · Esc close';
+    } else if (mode === 'path') {
+      els.assistModeLabel.textContent = 'Path Completion';
+      els.assistCount.textContent = `${state.assist.items.length} item(s)`;
+      els.assistFooter.textContent = 'Tab / Click complete · ↑↓ select · Enter apply · Esc close';
+    } else {
+      els.assistModeLabel.textContent = 'History Suggestions (PSReadLine)';
+      els.assistCount.textContent = `${state.assist.items.length} / ${state.assist.total}`;
+      els.assistFooter.textContent = 'Tab / → complete top · ↑↓ select · Enter run (or apply selected) · Esc close';
+    }
+
+    els.assistList.textContent = '';
+
+    if (state.assist.items.length === 0) {
+      const emptyEl = document.createElement('div');
+      emptyEl.className = 'assist-empty';
+      emptyEl.textContent =
+        mode === 'search' ? 'No matching history commands.' : 'No suggestions available.';
+      els.assistList.append(emptyEl);
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    let activeEl = null;
+
+    state.assist.items.forEach((item, idx) => {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'assist-item';
+      btn.setAttribute('role', 'option');
+      const isActive = idx === state.assist.activeIndex;
+      btn.setAttribute('aria-selected', String(isActive));
+      if (isActive) {
+        btn.classList.add('is-active');
+        activeEl = btn;
+      } else if (mode === 'predict' && state.assist.activeIndex === -1 && idx === 0) {
+        btn.classList.add('is-top-preview');
+      }
+
+      const textSpan = document.createElement('span');
+      textSpan.className = 'assist-item-text';
+
+      const metaSpan = document.createElement('span');
+      metaSpan.className = 'assist-item-meta';
+
+      if (mode === 'path') {
+        textSpan.textContent = item.label;
+        btn.title = item.rawPath || item.label;
+        const badge = document.createElement('span');
+        badge.className = item.isDirectory ? 'assist-badge assist-badge-dir' : 'assist-badge';
+        badge.textContent = item.isDirectory ? 'Dir' : 'File';
+        metaSpan.append(badge);
+      } else {
+        const lines = item.text.split('\n');
+        const firstLine = lines[0];
+        btn.title = item.text;
+        const matchOnFirstLine = item.matchStart >= 0 && item.matchStart < firstLine.length;
+        textSpan.append(
+          buildHighlightedTextFragment(
+            firstLine,
+            matchOnFirstLine ? item.matchStart : -1,
+            matchOnFirstLine ? item.matchEnd : -1,
+          ),
+        );
+
+        if (lines.length > 1) {
+          const mlBadge = document.createElement('span');
+          mlBadge.className = 'assist-badge';
+          mlBadge.textContent = `↵ ${lines.length} lines`;
+          metaSpan.append(mlBadge);
+        }
+        if (mode === 'predict' && state.assist.activeIndex === -1 && idx === 0) {
+          const hintBadge = document.createElement('span');
+          hintBadge.className = 'assist-badge';
+          hintBadge.textContent = 'Tab / →';
+          metaSpan.append(hintBadge);
+        }
+      }
+
+      btn.append(textSpan, metaSpan);
+      btn.addEventListener('mousedown', (e) => {
+        e.preventDefault();
+      });
+      btn.addEventListener('click', () => {
+        applyAssistItem(item);
+      });
+      fragment.append(btn);
+    });
+
+    els.assistList.append(fragment);
+    if (activeEl && typeof activeEl.scrollIntoView === 'function') {
+      activeEl.scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  function updatePredictAssist() {
+    const value = els.commandInput.value;
+    if (!value.trim() || value.includes('\n')) {
+      if (state.assist.open && state.assist.mode !== 'search') {
+        closeAssist();
+      }
+      return;
+    }
+
+    const res = utils.findHistorySuggestions(state.commandHistory, value, {
+      mode: 'predict',
+      limit: 8,
+    });
+    if (res.items.length === 0) {
+      if (state.assist.open && state.assist.mode !== 'search') {
+        closeAssist();
+      }
+      return;
+    }
+
+    state.assist.open = true;
+    state.assist.mode = 'predict';
+    state.assist.items = res.items;
+    state.assist.total = res.total;
+    state.assist.activeIndex = -1;
+    state.assist.pathRange = null;
+    renderAssistPopup();
+  }
+
+  function updateSearchAssist(query, options = {}) {
+    const res = utils.findHistorySuggestions(state.commandHistory, query, {
+      mode: 'search',
+      limit: 15,
+    });
+    state.assist.open = true;
+    state.assist.mode = 'search';
+    state.assist.items = res.items;
+    state.assist.total = res.total;
+    state.assist.pathRange = null;
+    if (res.items.length === 0) {
+      state.assist.activeIndex = -1;
+    } else if (!options.preserveIndex || state.assist.activeIndex < 0 || state.assist.activeIndex >= res.items.length) {
+      state.assist.activeIndex = 0;
+    }
+    renderAssistPopup();
+  }
+
+  function openHistorySearch() {
+    resetHistoryBrowse();
+    const initialQuery = els.commandInput.value.includes('\n') ? '' : els.commandInput.value.trim();
+    els.assistSearchInput.value = initialQuery;
+    updateSearchAssist(initialQuery);
+    els.assistSearchInput.focus();
+    els.assistSearchInput.select();
+    refreshShellHistory();
+  }
+
+  function moveAssistSelection(delta, options = {}) {
+    const total = state.assist.items.length;
+    if (total === 0) {
+      return;
+    }
+    const wrap = Boolean(options.wrap);
+    let next = state.assist.activeIndex + delta;
+    if (wrap) {
+      if (next < 0) {
+        next = total - 1;
+      } else if (next >= total) {
+        next = 0;
+      }
+    } else if (next < -1) {
+      next = -1;
+    } else if (next >= total) {
+      next = total - 1;
+    }
+    state.assist.activeIndex = next;
+    renderAssistPopup();
+  }
+
+  function stepHistoryBrowse(direction) {
+    if (!state.historyBrowse.active) {
+      if (direction <= 0) {
+        return false;
+      }
+      const draft = els.commandInput.value;
+      const trimmedDraft = draft.trim();
+      const matches = trimmedDraft
+        ? state.commandHistory.filter(
+            (entry) => entry.toLowerCase().startsWith(draft.toLowerCase()) && entry !== draft,
+          )
+        : state.commandHistory.slice();
+      if (matches.length === 0) {
+        return false;
+      }
+      state.historyBrowse.active = true;
+      state.historyBrowse.draft = draft;
+      state.historyBrowse.matches = matches;
+      state.historyBrowse.index = 0;
+      closeAssist();
+      setComposerValue(matches[0], matches[0].length);
+      return true;
+    }
+
+    const nextIdx = state.historyBrowse.index + direction;
+    if (nextIdx < 0) {
+      const draft = state.historyBrowse.draft;
+      resetHistoryBrowse();
+      closeAssist();
+      setComposerValue(draft, draft.length);
+      return true;
+    }
+    if (nextIdx >= state.historyBrowse.matches.length) {
+      return true;
+    }
+    state.historyBrowse.index = nextIdx;
+    const recalled = state.historyBrowse.matches[nextIdx];
+    closeAssist();
+    setComposerValue(recalled, recalled.length);
+    return true;
+  }
+
+  async function handleTabComplete() {
+    if (state.assist.open && state.assist.activeIndex >= 0 && state.assist.items[state.assist.activeIndex]) {
+      applyAssistItem(state.assist.items[state.assist.activeIndex]);
+      return;
+    }
+    if (state.assist.open && state.assist.mode === 'path' && state.assist.items.length > 0) {
+      applyAssistItem(state.assist.items[0]);
+      return;
+    }
+
+    const value = els.commandInput.value;
+    const cursorPos = els.commandInput.selectionStart;
+    if (cursorPos !== els.commandInput.selectionEnd) {
+      return;
+    }
+
+    const tokenInfo = utils.extractPathTokenAtCursor(value, cursorPos);
+    const preferPath = Boolean(state.cwd) && (tokenInfo.looksLikePath || !tokenInfo.isFirstWord);
+
+    const tryHistoryPredict = () => {
+      if (state.assist.open && state.assist.mode === 'predict' && state.assist.items.length > 0) {
+        applyAssistItem(state.assist.items[0]);
+        return true;
+      }
+      if (!value.trim() || value.includes('\n')) {
+        return false;
+      }
+      const res = utils.findHistorySuggestions(state.commandHistory, value, {
+        mode: 'predict',
+        limit: 1,
+      });
+      if (res.items.length > 0) {
+        applyAssistItem(res.items[0]);
+        return true;
+      }
+      return false;
+    };
+
+    const tryPathComplete = async () => {
+      if (!state.cwd || typeof api.completePath !== 'function') {
+        return false;
+      }
+      const reqSeq = ++state.tabRequestSeq;
+      let res;
+      try {
+        res = await api.completePath({ cwd: state.cwd, token: tokenInfo.token });
+      } catch {
+        return false;
+      }
+      if (
+        reqSeq !== state.tabRequestSeq ||
+        els.commandInput.value !== value ||
+        els.commandInput.selectionStart !== cursorPos
+      ) {
+        return true;
+      }
+      if (!res || !Array.isArray(res.items) || res.items.length === 0) {
+        return false;
+      }
+
+      if (res.items.length === 1) {
+        const inserted = res.items[0].insertText;
+        const next = `${value.slice(0, tokenInfo.start)}${inserted}${value.slice(tokenInfo.end)}`;
+        resetHistoryBrowse();
+        closeAssist();
+        setComposerValue(next, tokenInfo.start + inserted.length);
+        return true;
+      }
+
+      let rangeStart = tokenInfo.start;
+      let rangeEnd = tokenInfo.end;
+      if (typeof res.commonInsertText === 'string' && res.commonInsertText.length > 0) {
+        const next = `${value.slice(0, rangeStart)}${res.commonInsertText}${value.slice(rangeEnd)}`;
+        resetHistoryBrowse();
+        setComposerValue(next, rangeStart + res.commonInsertText.length);
+        rangeEnd = rangeStart + res.commonInsertText.length;
+      }
+
+      state.assist.open = true;
+      state.assist.mode = 'path';
+      state.assist.items = res.items;
+      state.assist.total = res.items.length;
+      state.assist.activeIndex = -1;
+      state.assist.pathRange = { start: rangeStart, end: rangeEnd };
+      renderAssistPopup();
+      return true;
+    };
+
+    if (preferPath) {
+      const completedPath = await tryPathComplete();
+      if (!completedPath) {
+        tryHistoryPredict();
+      }
+    } else {
+      const completedHistory = tryHistoryPredict();
+      if (!completedHistory && state.cwd) {
+        await tryPathComplete();
+      }
+    }
+  }
+
   function updateComposerControls() {
     const hasCwd = state.cwd.trim().length > 0;
     const hasCommand = els.commandInput.value.trim().length > 0;
@@ -184,13 +656,13 @@
       els.stopBtn.textContent = 'Stop';
     } else if (!hasCommand) {
       els.composerStatus.classList.remove('composer-status-warn');
-      els.composerStatus.textContent = 'Paste a command or script, review it, then click Run.';
+      els.composerStatus.textContent = 'Paste a command or script, review it, then press Enter or click Run.';
       els.runBtn.title = 'Paste or enter a command first';
       els.stopBtn.textContent = 'Stop';
     } else {
       els.composerStatus.classList.remove('composer-status-warn');
-      els.composerStatus.textContent = 'Ready — review the full command and folder, then click Run.';
-      els.runBtn.title = 'Run command in selected working directory';
+      els.composerStatus.textContent = 'Ready — review the full command and folder, then press Enter or click Run.';
+      els.runBtn.title = 'Run command in selected working directory (Enter)';
       els.stopBtn.textContent = 'Stop';
     }
   }
@@ -901,6 +1373,9 @@
   }
 
   async function handleRun() {
+    if (state.startingRun || state.activeRunId !== null) {
+      return;
+    }
     showComposerError('');
     const command = els.commandInput.value;
     const cwd = state.cwd;
@@ -913,9 +1388,13 @@
       return;
     }
 
+    state.startingRun = true;
     els.runBtn.disabled = true;
+    closeAssist();
+    resetHistoryBrowse();
     try {
       const run = await api.runCommand({ command, cwd });
+      recordExecutedCommand(command);
       // Auto-clear editor once the run has started cleanly.
       els.commandInput.value = '';
       if (run && !state.runs.has(run.id)) {
@@ -926,9 +1405,10 @@
         createRunCard(run);
         selectRun(run.id);
       }
-      updateComposerControls();
     } catch (err) {
       showComposerError(err.message || String(err));
+    } finally {
+      state.startingRun = false;
       updateComposerControls();
     }
   }
@@ -1002,14 +1482,170 @@
   els.clearEditorBtn.addEventListener('click', () => {
     els.commandInput.value = '';
     showComposerError('');
+    resetHistoryBrowse();
+    closeAssist();
     updateComposerControls();
     els.commandInput.focus();
   });
 
-  // Explicitly only update button enabled state on input/paste; NEVER auto-run.
+  els.historySearchBtn.addEventListener('click', () => {
+    openHistorySearch();
+  });
+
+  els.assistCloseBtn.addEventListener('click', () => {
+    closeAssist();
+    els.commandInput.focus();
+  });
+
+  els.assistSearchInput.addEventListener('input', () => {
+    updateSearchAssist(els.assistSearchInput.value);
+  });
+
+  els.assistSearchInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) {
+      return;
+    }
+    if (e.key === 'ArrowDown' || ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'r')) {
+      e.preventDefault();
+      e.stopPropagation();
+      moveAssistSelection(1, { wrap: true });
+      return;
+    }
+    if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      moveAssistSelection(-1, { wrap: true });
+      return;
+    }
+    if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault();
+      const idx = state.assist.activeIndex >= 0 ? state.assist.activeIndex : 0;
+      if (state.assist.items[idx]) {
+        applyAssistItem(state.assist.items[idx]);
+      } else {
+        closeAssist();
+        els.commandInput.focus();
+      }
+      return;
+    }
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      closeAssist();
+      els.commandInput.focus();
+    }
+  });
+
+  // Never auto-run or pop up prediction over pasted text (including multiline scripts).
+  els.commandInput.addEventListener('paste', () => {
+    state.suppressNextPredictOnPaste = true;
+    resetHistoryBrowse();
+    closeAssist();
+  });
+
+  // Explicitly only update button enabled state & predictions on input; NEVER auto-run on paste.
   els.commandInput.addEventListener('input', () => {
     showComposerError('');
+    resetHistoryBrowse();
     updateComposerControls();
+    if (state.suppressNextPredictOnPaste) {
+      state.suppressNextPredictOnPaste = false;
+      closeAssist();
+      return;
+    }
+    updatePredictAssist();
+  });
+
+  // Plain Enter runs the command; Shift+Enter inserts a newline;
+  // Tab / Right-Arrow completes; Up / Down browses history or selects popup item; Ctrl+R searches history.
+  els.commandInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) {
+      return;
+    }
+
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r') {
+      e.preventDefault();
+      e.stopPropagation();
+      openHistorySearch();
+      return;
+    }
+
+    if (e.key === 'Escape' && state.assist.open) {
+      e.preventDefault();
+      closeAssist();
+      return;
+    }
+
+    if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      handleTabComplete();
+      return;
+    }
+
+    if (
+      e.key === 'ArrowRight' &&
+      !e.shiftKey &&
+      !e.ctrlKey &&
+      !e.metaKey &&
+      !e.altKey &&
+      state.assist.open &&
+      state.assist.mode === 'predict' &&
+      state.assist.items.length > 0 &&
+      els.commandInput.selectionStart === els.commandInput.selectionEnd &&
+      els.commandInput.selectionEnd === els.commandInput.value.length
+    ) {
+      e.preventDefault();
+      const idx = state.assist.activeIndex >= 0 ? state.assist.activeIndex : 0;
+      applyAssistItem(state.assist.items[idx]);
+      return;
+    }
+
+    if (e.key === 'ArrowDown' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (state.historyBrowse.active) {
+        e.preventDefault();
+        stepHistoryBrowse(-1);
+        return;
+      }
+      if (state.assist.open && state.assist.items.length > 0) {
+        e.preventDefault();
+        moveAssistSelection(1);
+        return;
+      }
+    }
+
+    if (e.key === 'ArrowUp' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (state.assist.open && state.assist.activeIndex >= 0) {
+        e.preventDefault();
+        moveAssistSelection(-1);
+        return;
+      }
+      const caretCollapsed = els.commandInput.selectionStart === els.commandInput.selectionEnd;
+      if (
+        state.historyBrowse.active ||
+        (caretCollapsed && utils.isCursorOnFirstLine(els.commandInput.value, els.commandInput.selectionStart))
+      ) {
+        if (stepHistoryBrowse(1)) {
+          e.preventDefault();
+          return;
+        }
+      }
+    }
+
+    if (!utils.shouldRunOnComposerKeydown(e)) {
+      return;
+    }
+
+    e.preventDefault();
+    if (state.assist.open && state.assist.activeIndex >= 0 && state.assist.items[state.assist.activeIndex]) {
+      applyAssistItem(state.assist.items[state.assist.activeIndex]);
+      return;
+    }
+
+    if (e.repeat || state.activeRunId !== null || state.startingRun) {
+      return;
+    }
+    if (!els.commandInput.value.trim()) {
+      return;
+    }
+    handleRun();
   });
 
   // Header & panel toggles
@@ -1094,7 +1730,35 @@
     if (state.find.open && e.key === 'Escape') {
       e.preventDefault();
       closeFindBar();
+      return;
     }
+    if (!state.find.open && modifier && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'r') {
+      e.preventDefault();
+      if (state.assist.open && state.assist.mode === 'search') {
+        moveAssistSelection(1, { wrap: true });
+      } else {
+        openHistorySearch();
+      }
+    }
+  });
+
+  document.addEventListener('mousedown', (e) => {
+    if (!state.assist.open) {
+      return;
+    }
+    if (
+      els.composerAssist.contains(e.target) ||
+      e.target === els.commandInput ||
+      e.target === els.historySearchBtn
+    ) {
+      return;
+    }
+    closeAssist();
+  });
+
+  // Keep PSReadLine history fresh when returning from an external pwsh window.
+  window.addEventListener('focus', () => {
+    refreshShellHistory();
   });
 
   async function init() {
@@ -1105,7 +1769,9 @@
       renderEnvironment(initial.environment);
       renderHistoryStatus(initial.history);
       state.activeRunId = initial.activeRunId || null;
+      state.shellHistory = Array.isArray(initial.shellHistory?.entries) ? initial.shellHistory.entries : [];
       rebuildRunList(initial.runs || []);
+      rebuildMergedCommandHistory();
       updateComposerControls();
     } catch (err) {
       showComposerError(`Initialization failed: ${err.message || err}`);

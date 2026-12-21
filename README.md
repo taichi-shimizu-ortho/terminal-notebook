@@ -37,8 +37,9 @@ npm test
 
 1. Click **Choose Folder…** to pick a working directory using the native folder picker.
 2. Paste a single command or multiline shell script into the plain-text editor.
-3. Review the full command and working directory, then click **Run**.
-   - Opening the app, pasting text, or changing folders **never** executes anything automatically.
+3. Review the full command and working directory, then press **Enter** or click **Run** (press **Shift+Enter** to insert a newline).
+   - Opening the app, pasting text (including multiline commands), or changing folders **never** executes anything automatically; pasted newlines are preserved.
+   - **PSReadLine-style history & completion (Windows two-way sync):** On Windows, the editor reads from and appends executed commands to `%APPDATA%\Microsoft\Windows\PowerShell\PSReadLine\ConsoleHost_history.txt` (refreshing on window focus). Typing shows a history prediction dropdown (`Tab` / `→` to complete, `↑`/`↓` to browse history or pick an item, `Ctrl+R` for reverse history search, and `Tab` on path tokens to complete files/folders in the selected working directory).
    - Once execution starts cleanly, the command editor clears automatically so it is ready for the next paste (the exact executed command stays visible in its run card).
 4. Inspect the result in its own card (command, working directory, status/exit code, and captured output).
 5. Copy back to your browser chat:

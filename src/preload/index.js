@@ -13,6 +13,21 @@ const api = Object.freeze({
     return ipcRenderer.invoke('tn:check-environment');
   },
 
+  getShellHistory() {
+    return ipcRenderer.invoke('tn:get-shell-history');
+  },
+
+  completePath(payload) {
+    if (!payload || typeof payload !== 'object') {
+      return Promise.reject(new Error('Invalid path completion payload.'));
+    }
+    const { cwd, token } = payload;
+    if (typeof cwd !== 'string' || typeof token !== 'string') {
+      return Promise.reject(new Error('cwd and token must be strings.'));
+    }
+    return ipcRenderer.invoke('tn:complete-path', { cwd, token });
+  },
+
   selectDirectory() {
     return ipcRenderer.invoke('tn:select-directory');
   },
