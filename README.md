@@ -25,6 +25,33 @@ npm start
 >
 > In PowerShell: `$env:NODE_USE_ENV_PROXY=1; node node_modules/electron/install.js`
 
+### Start Menu Shortcut (Windows)
+
+There is no packaged `.exe`, so create a shortcut that starts Electron with this folder. In PowerShell, from the project folder:
+
+1. Install the dependencies and make sure Electron's binary is downloaded (`npm install` alone may not fetch it until the first launch):
+
+   ```powershell
+   npm.cmd install
+   node node_modules/electron/install.js
+   ```
+
+2. Create the shortcut:
+
+   ```powershell
+   $dir = (Get-Location).Path
+   $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Terminal Notebook.lnk'
+   $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+   $s.TargetPath = "$dir\node_modules\electron\dist\electron.exe"
+   $s.Arguments = "`"$dir`""
+   $s.WorkingDirectory = $dir
+   $s.Save()
+   ```
+
+3. Press the Windows key, search for **Terminal Notebook**, right-click it, and choose **Pin to Start**.
+
+The shortcut shows Electron's default icon. It stores absolute paths: if you move the project folder, run step 2 again; if you delete `node_modules`, run step 1 again. To remove it, delete `Terminal Notebook.lnk` from the folder that opens with `explorer.exe shell:Programs`.
+
 ### Run Automated Tests
 
 ```bash
