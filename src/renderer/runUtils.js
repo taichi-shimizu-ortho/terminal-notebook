@@ -71,6 +71,15 @@
   }
 
   /**
+   * Determines whether a keydown event in the interactive stdin text box should
+   * confirm and send the edited input. Plain Enter sends; modifier combos and
+   * IME composition confirmation do not send.
+   */
+  function shouldSendStdinOnKeydown(event) {
+    return shouldRunOnComposerKeydown(event);
+  }
+
+  /**
    * Merges two newest-first command lists into one deduplicated newest-first list.
    */
   function mergeCommandHistory(primaryList, secondaryList, maxEntries = 5000) {
@@ -260,6 +269,7 @@
     formatCommandAndOutput,
     findTextMatches,
     shouldRunOnComposerKeydown,
+    shouldSendStdinOnKeydown,
     mergeCommandHistory,
     findHistorySuggestions,
     extractPathTokenAtCursor,

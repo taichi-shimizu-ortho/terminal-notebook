@@ -85,6 +85,7 @@ function sendRunEvent(type, payload) {
 
 runner.on('run:created', (run) => sendRunEvent('created', run));
 runner.on('run:chunk', (chunk) => sendRunEvent('chunk', chunk));
+runner.on('run:stdin-closed', (info) => sendRunEvent('stdin-closed', info));
 runner.on('run:finalized', (run) => {
   if (historyStore && historyStore.isEnabled()) {
     try {
@@ -230,6 +231,33 @@ function registerIpcHandlers() {
       throw new Error('Invalid runId.');
     }
     return runner.stop(runId || undefined);
+  });
+
+  ipcMain.handle('tn:send-input', (event, request) => {
+    if (!isTrustedSender(event, mainWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (!request || typeof request !== 'object') {
+      throw new Error('Invalid stdin input request.');
+    }
+    const { runId, text } = request;
+    if (runId !== undefined && runId !== null && typeof runId !== 'string') {
+      throw new Error('Invalid runId.');
+    }
+    if (typeof text !== 'string') {
+      throw new Error('Input text must be a string.');
+    }
+    return runner.sendInput({ runId: runId || undefined, text, appendNewline: true });
+  });
+
+  ipcMain.handle('tn:close-stdin', (event, runId) => {
+    if (!isTrustedSender(event, mainWindow)) {
+      throw new Error('Unauthorized IPC sender.');
+    }
+    if (runId !== undefined && runId !== null && typeof runId !== 'string') {
+      throw new Error('Invalid runId.');
+    }
+    return runner.closeStdin(runId || undefined);
   });
 
   ipcMain.handle('tn:copy-text', (event, text) => {

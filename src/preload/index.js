@@ -2,7 +2,7 @@
 
 const { contextBridge, ipcRenderer } = require('electron');
 
-const VALID_EVENT_TYPES = new Set(['created', 'chunk', 'finalized', 'history-updated']);
+const VALID_EVENT_TYPES = new Set(['created', 'chunk', 'stdin-closed', 'finalized', 'history-updated']);
 
 const api = Object.freeze({
   getInitialState() {
@@ -48,6 +48,27 @@ const api = Object.freeze({
       return Promise.reject(new Error('runId must be a string.'));
     }
     return ipcRenderer.invoke('tn:stop-run', runId ?? null);
+  },
+
+  sendInput(payload) {
+    if (!payload || typeof payload !== 'object') {
+      return Promise.reject(new Error('Invalid stdin payload.'));
+    }
+    const { runId, text } = payload;
+    if (runId !== undefined && runId !== null && typeof runId !== 'string') {
+      return Promise.reject(new Error('runId must be a string.'));
+    }
+    if (typeof text !== 'string') {
+      return Promise.reject(new Error('text must be a string.'));
+    }
+    return ipcRenderer.invoke('tn:send-input', { runId: runId ?? null, text });
+  },
+
+  closeStdin(runId) {
+    if (runId !== undefined && runId !== null && typeof runId !== 'string') {
+      return Promise.reject(new Error('runId must be a string.'));
+    }
+    return ipcRenderer.invoke('tn:close-stdin', runId ?? null);
   },
 
   copyText(text) {

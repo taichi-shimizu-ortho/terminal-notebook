@@ -23,6 +23,7 @@ function serializeRun(run) {
     signal: run.signal,
     errorMessage: run.errorMessage,
     stopRequested: run.stopRequested,
+    stdinClosed: Boolean(run.stdinClosed),
     output: run.output,
     capturedBytes: run.capturedBytes,
     totalBytes: run.totalBytes,
@@ -164,6 +165,7 @@ class CommandRunner extends EventEmitter {
       signal: null,
       errorMessage: null,
       stopRequested: false,
+      stdinClosed: false,
       output: '',
       capturedBytes: 0,
       totalBytes: 0,
@@ -215,6 +217,7 @@ class CommandRunner extends EventEmitter {
       }
 
       Object.assign(run, updates, {
+        stdinClosed: true,
         finishedAt: new Date().toISOString(),
       });
 
@@ -294,7 +297,7 @@ class CommandRunner extends EventEmitter {
         ...launch.options,
         cwd,
         env: launch.env,
-        stdio: ['ignore', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe'],
       });
     } catch (err) {
       const snapshot = serializeRun(run);
@@ -317,6 +320,25 @@ class CommandRunner extends EventEmitter {
 
     const initialSnapshot = serializeRun(run);
     this.emit('run:created', initialSnapshot);
+
+    const markStdinClosed = () => {
+      if (finalized || run.stdinClosed) {
+        return;
+      }
+      run.stdinClosed = true;
+      this.emit('run:stdin-closed', { id: run.id });
+    };
+
+    if (child.stdin) {
+      child.stdin.on('error', () => {
+        markStdinClosed();
+      });
+      child.stdin.on('close', () => {
+        markStdinClosed();
+      });
+    } else {
+      run.stdinClosed = true;
+    }
 
     if (child.stdout) {
       child.stdout.on('data', (chunk) => appendChunk('stdout', chunk));
@@ -354,6 +376,68 @@ class CommandRunner extends EventEmitter {
     return initialSnapshot;
   }
 
+  sendInput({ runId, text, appendNewline = true } = {}) {
+    if (typeof text !== 'string') {
+      throw new Error('Input text must be a string.');
+    }
+    if (!this._active) {
+      return { sent: false, reason: 'no_active_run' };
+    }
+    if (runId && this._active.run.id !== runId) {
+      return { sent: false, reason: 'run_mismatch' };
+    }
+
+    const { run, child, isFinalized } = this._active;
+    if (isFinalized()) {
+      return { sent: false, reason: 'already_finalized' };
+    }
+    if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded || run.stdinClosed) {
+      run.stdinClosed = true;
+      return { sent: false, reason: 'stdin_closed' };
+    }
+
+    const payload = appendNewline ? `${text}\n` : text;
+    try {
+      child.stdin.write(payload, 'utf8');
+      return {
+        sent: true,
+        id: run.id,
+        bytes: Buffer.byteLength(payload, 'utf8'),
+      };
+    } catch {
+      run.stdinClosed = true;
+      this.emit('run:stdin-closed', { id: run.id });
+      return { sent: false, reason: 'stdin_closed' };
+    }
+  }
+
+  closeStdin(runId) {
+    if (!this._active) {
+      return { closed: false, reason: 'no_active_run' };
+    }
+    if (runId && this._active.run.id !== runId) {
+      return { closed: false, reason: 'run_mismatch' };
+    }
+
+    const { run, child, isFinalized } = this._active;
+    if (isFinalized()) {
+      return { closed: false, reason: 'already_finalized' };
+    }
+    if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded || run.stdinClosed) {
+      run.stdinClosed = true;
+      return { closed: false, reason: 'already_closed' };
+    }
+
+    run.stdinClosed = true;
+    try {
+      child.stdin.end();
+    } catch {
+      // Ignore stream shutdown errors.
+    }
+    this.emit('run:stdin-closed', { id: run.id });
+    return { closed: true, id: run.id };
+  }
+
   stop(runId) {
     if (!this._active) {
       return { stopped: false, reason: 'no_active_run' };
@@ -377,6 +461,9 @@ class CommandRunner extends EventEmitter {
         // shell is gone so the run still finalizes and the next command can start.
         const timer = setInterval(() => {
           if (child.exitCode !== null || child.signalCode !== null) {
+            if (child.stdin && !child.stdin.destroyed) {
+              child.stdin.destroy();
+            }
             child.stdout.destroy();
             child.stderr.destroy();
           }
