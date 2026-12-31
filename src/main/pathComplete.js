@@ -33,6 +33,27 @@ function longestCommonPrefix(strings, caseInsensitive) {
   return prefix;
 }
 
+// Reads a partially typed zsh word: backslash escapes outside quotes, none inside single quotes.
+function unescapePosixToken(raw, quote) {
+  if (quote === "'") {
+    return raw.replace(/'\\''/g, "'");
+  }
+  return raw.replace(quote === '"' ? /\\(["\\$`])/g : /\\([\s\S])/g, '$1');
+}
+
+function formatPosixToken(rawPath, quote, { close = true } = {}) {
+  const end = close ? quote : '';
+  if (quote === "'") {
+    return `'${rawPath.replace(/'/g, "'\\''")}${end}`;
+  }
+  if (quote === '"') {
+    return `"${rawPath.replace(/["\\$`]/g, '\\$&')}${end}`;
+  }
+  // A leading ~/ must stay unescaped, or zsh would not expand it.
+  const home = rawPath.startsWith('~/') ? '~/' : '';
+  return home + rawPath.slice(home.length).replace(/[^\w@%+:,./\-\u0080-\uffff]/g, '\\$&');
+}
+
 function formatCompletedToken(rawPath, preferredQuote) {
   const quote = preferredQuote === "'" || preferredQuote === '"' ? preferredQuote : '';
   if (quote) {
@@ -72,6 +93,10 @@ function completePath(options = {}) {
       raw = raw.slice(0, -1);
     }
   }
+  if (!isWin) {
+    raw = unescapePosixToken(raw, quote);
+  }
+  const format = isWin ? formatCompletedToken : formatPosixToken;
 
   // Split directory prefix vs partial basename.
   const lastSlash = raw.lastIndexOf('/');
@@ -101,6 +126,8 @@ function completePath(options = {}) {
   }
 
   const lowerPrefix = basePrefix.toLowerCase();
+  // macOS may store Japanese names decomposed (NFD) while the keyboard types them composed (NFC).
+  const nfcPrefix = basePrefix.normalize('NFC');
   const showDotFiles = basePrefix.startsWith('.');
   const matched = [];
 
@@ -113,7 +140,7 @@ function completePath(options = {}) {
 
     const isMatch = isWin
       ? name.toLowerCase().startsWith(lowerPrefix)
-      : name.startsWith(basePrefix);
+      : name.normalize('NFC').startsWith(nfcPrefix);
 
     if (!isMatch) {
       continue;
@@ -134,7 +161,7 @@ function completePath(options = {}) {
       isDirectory,
       rawCompleted,
       label: `${name}${isDirectory ? sep : ''}`,
-      insertText: formatCompletedToken(rawCompleted, quote),
+      insertText: format(rawCompleted, quote),
     });
   }
 
@@ -166,7 +193,11 @@ function completePath(options = {}) {
       isWin,
     );
     if (lcp.length > raw.length) {
-      commonInsertText = quote ? `${quote}${lcp}` : formatCompletedToken(lcp, '');
+      if (!isWin) {
+        commonInsertText = formatPosixToken(lcp, quote, { close: false });
+      } else {
+        commonInsertText = quote ? `${quote}${lcp}` : formatCompletedToken(lcp, '');
+      }
     }
   }
 

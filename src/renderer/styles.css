@@ -434,7 +434,15 @@ body {
   color: var(--text-muted);
 }
 
+.command-input-wrap {
+  position: relative;
+  border-radius: 8px;
+  background: var(--bg-output);
+}
+
 .command-input {
+  display: block;
+  position: relative;
   width: 100%;
   min-height: 110px;
   max-height: 360px;
@@ -442,12 +450,40 @@ body {
   padding: 10px 12px;
   border: 1px solid var(--border-strong);
   border-radius: 8px;
-  background: var(--bg-output);
+  background: transparent;
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 13px;
   line-height: 1.5;
   tab-size: 2;
+}
+
+/* Sits behind the transparent textarea and must wrap text exactly as it does. */
+.command-ghost {
+  position: absolute;
+  top: 0;
+  left: 0;
+  height: 100%;
+  padding: 10px 12px;
+  border: 1px solid transparent;
+  overflow: hidden;
+  color: transparent;
+  font-family: var(--font-mono);
+  font-size: 13px;
+  line-height: 1.5;
+  tab-size: 2;
+  white-space: pre-wrap;
+  overflow-wrap: break-word;
+  pointer-events: none;
+}
+
+.command-ghost[hidden] {
+  display: none;
+}
+
+.command-ghost-text {
+  color: var(--text-muted);
+  opacity: 0.75;
 }
 
 .command-input:focus {
@@ -866,6 +902,12 @@ body {
 .run-meta-tag {
   font-size: 11.5px;
   color: var(--text-muted);
+}
+
+.run-step-label {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
 }
 
 .run-header-actions {

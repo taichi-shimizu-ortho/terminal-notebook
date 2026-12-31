@@ -42,6 +42,7 @@
     chooseFolderBtn: document.getElementById('choose-folder-btn'),
     cwdDisplay: document.getElementById('cwd-display'),
     commandInput: document.getElementById('command-input'),
+    commandGhost: document.getElementById('command-ghost'),
     composerAssist: document.getElementById('composer-assist'),
     assistModeLabel: document.getElementById('assist-mode-label'),
     assistSearchInput: document.getElementById('assist-search-input'),
@@ -50,6 +51,7 @@
     assistList: document.getElementById('assist-list'),
     assistFooter: document.getElementById('assist-footer'),
     runBtn: document.getElementById('run-btn'),
+    runStepsBtn: document.getElementById('run-steps-btn'),
     stopBtn: document.getElementById('stop-btn'),
     historySearchBtn: document.getElementById('history-search-btn'),
     clearEditorBtn: document.getElementById('clear-editor-btn'),
@@ -62,9 +64,16 @@
 
   const state = {
     isWindows: false,
+    isMac: false,
+    // macOS: gray text after the caret, like zsh-autosuggestions. Windows uses the popup instead.
+    inlineSuggestion: '',
     cwd: '',
     activeRunId: null,
     startingRun: false,
+    // Set while the commands of a script run one after another: { index, total, canceled }.
+    stepRun: null,
+    stepLabels: new Map(), // runId -> "Step 1/4 · comment"
+    finalizeWaiters: new Map(), // runId -> callback receiving the finished run
     selectedRunId: null,
     environment: null,
     history: null,
@@ -105,6 +114,7 @@
   // index.html carries the macOS wording; swap it on Windows.
   function applyPlatformText(platform) {
     state.isWindows = platform === 'win32';
+    state.isMac = platform === 'darwin';
     if (!state.isWindows) {
       return;
     }
@@ -232,7 +242,46 @@
     state.historyBrowse.index = -1;
   }
 
+  function setInlineSuggestion(text) {
+    state.inlineSuggestion = text;
+    els.commandGhost.hidden = !text;
+    els.commandGhost.textContent = '';
+    if (!text) {
+      return;
+    }
+    const ghostText = document.createElement('span');
+    ghostText.className = 'command-ghost-text';
+    ghostText.textContent = text;
+    els.commandGhost.append(document.createTextNode(els.commandInput.value), ghostText);
+    // clientWidth excludes a visible scrollbar, so both layers wrap at the same column.
+    els.commandGhost.style.width = `${els.commandInput.clientWidth + 2}px`;
+    els.commandGhost.scrollTop = els.commandInput.scrollTop;
+  }
+
+  function updateInlineSuggestion() {
+    setInlineSuggestion(
+      state.isMac && !state.historyBrowse.active
+        ? utils.findInlineSuggestion(state.commandHistory, els.commandInput.value)
+        : '',
+    );
+  }
+
+  // Accepts all of the gray suggestion, or only its next word. Only applies with the caret at the end.
+  function acceptInlineSuggestion({ wordOnly = false } = {}) {
+    const { value, selectionStart, selectionEnd } = els.commandInput;
+    if (!state.inlineSuggestion || selectionStart !== value.length || selectionEnd !== value.length) {
+      return false;
+    }
+    const accepted = wordOnly ? utils.takeNextSuggestionWord(state.inlineSuggestion) : state.inlineSuggestion;
+    resetHistoryBrowse();
+    closeAssist();
+    setComposerValue(value + accepted);
+    els.commandInput.scrollTop = els.commandInput.scrollHeight;
+    return true;
+  }
+
   function closeAssist() {
+    setInlineSuggestion('');
     state.assist.open = false;
     state.assist.mode = null;
     state.assist.items = [];
@@ -250,6 +299,7 @@
     els.commandInput.setSelectionRange(pos, pos);
     showComposerError('');
     updateComposerControls();
+    updateInlineSuggestion();
   }
 
   function applyAssistItem(item) {
@@ -410,6 +460,11 @@
   }
 
   function updatePredictAssist() {
+    if (state.isMac) {
+      closeAssist();
+      updateInlineSuggestion();
+      return;
+    }
     const value = els.commandInput.value;
     if (!value.trim() || value.includes('\n')) {
       if (state.assist.open && state.assist.mode !== 'search') {
@@ -458,6 +513,7 @@
 
   function openHistorySearch() {
     resetHistoryBrowse();
+    setInlineSuggestion('');
     const initialQuery = els.commandInput.value.includes('\n') ? '' : els.commandInput.value.trim();
     els.assistSearchInput.value = initialQuery;
     updateSearchAssist(initialQuery);
@@ -494,8 +550,9 @@
         return false;
       }
       const draft = els.commandInput.value;
-      const trimmedDraft = draft.trim();
-      const matches = trimmedDraft
+      // zsh's Up walks the whole history; PSReadLine's is filtered by what is already typed.
+      const filterByDraft = !state.isMac && draft.trim().length > 0;
+      const matches = filterByDraft
         ? state.commandHistory.filter(
             (entry) => entry.toLowerCase().startsWith(draft.toLowerCase()) && entry !== draft,
           )
@@ -546,10 +603,15 @@
       return;
     }
 
-    const tokenInfo = utils.extractPathTokenAtCursor(value, cursorPos);
+    const tokenInfo = utils.extractPathTokenAtCursor(value, cursorPos, {
+      backslashEscapes: !state.isWindows,
+    });
     const preferPath = Boolean(state.cwd) && (tokenInfo.looksLikePath || !tokenInfo.isFirstWord);
 
     const tryHistoryPredict = () => {
+      if (state.isMac) {
+        return acceptInlineSuggestion();
+      }
       if (state.assist.open && state.assist.mode === 'predict' && state.assist.items.length > 0) {
         applyAssistItem(state.assist.items[0]);
         return true;
@@ -631,19 +693,30 @@
     }
   }
 
+  // PowerShell needs different splitting rules, so scripts run as a whole on Windows.
+  function getEditorSteps() {
+    return state.isWindows ? [] : utils.splitShellSteps(els.commandInput.value);
+  }
+
   function updateComposerControls() {
     const hasCwd = state.cwd.trim().length > 0;
     const hasCommand = els.commandInput.value.trim().length > 0;
-    const isRunning = state.activeRunId !== null;
+    const isRunning = state.activeRunId !== null || state.stepRun !== null;
+    const steps = isRunning ? [] : getEditorSteps();
 
     els.runBtn.disabled = isRunning || !hasCwd || !hasCommand;
+    els.runStepsBtn.hidden = steps.length < 2;
+    els.runStepsBtn.disabled = !hasCwd;
+    els.runStepsBtn.textContent = `Run ${steps.length} Steps in Order`;
     els.stopBtn.disabled = !isRunning;
 
     if (isRunning) {
       const activeRun = state.runs.get(state.activeRunId);
       const seqLabel = activeRun ? `#${activeRun.sequence}` : '';
       els.composerStatus.classList.remove('composer-status-warn');
-      els.composerStatus.textContent = `Running ${seqLabel}… Only one command can run at a time.`;
+      els.composerStatus.textContent = state.stepRun
+        ? `Running step ${state.stepRun.index + 1} of ${state.stepRun.total}… Stop also cancels the remaining steps.`
+        : `Running ${seqLabel}… Only one command can run at a time.`;
       els.runBtn.title = 'Wait for the current command to finish or click Stop';
       const forceLabel = state.isWindows ? 'Force Stop' : 'Force Stop (SIGKILL)';
       els.stopBtn.textContent = activeRun && activeRun.stopRequested ? forceLabel : 'Stop';
@@ -661,7 +734,10 @@
       els.stopBtn.textContent = 'Stop';
     } else {
       els.composerStatus.classList.remove('composer-status-warn');
-      els.composerStatus.textContent = 'Ready — review the full command and folder, then press Enter or click Run.';
+      els.composerStatus.textContent =
+        steps.length > 1
+          ? `${steps.length} commands found — ${state.isMac ? '⌘' : 'Ctrl+'}Enter runs them one by one; Enter runs everything as one script.`
+          : 'Ready — review the full command and folder, then press Enter or click Run.';
       els.runBtn.title = 'Run command in selected working directory (Enter)';
       els.stopBtn.textContent = 'Stop';
     }
@@ -1040,12 +1116,16 @@
     timeMeta.className = 'run-meta-tag';
     timeMeta.textContent = formatTime(run.startedAt);
 
+    const stepLabel = document.createElement('span');
+    stepLabel.className = 'run-step-label';
+    stepLabel.hidden = true;
+
     const stderrBadge = document.createElement('span');
     stderrBadge.className = 'pill pill-muted';
     stderrBadge.textContent = 'includes stderr';
     stderrBadge.hidden = !run.hasStderr;
 
-    headerLeft.append(seqEl, selectedBadge, statusBadge, timeMeta, stderrBadge);
+    headerLeft.append(seqEl, selectedBadge, statusBadge, stepLabel, timeMeta, stderrBadge);
 
     const headerActions = document.createElement('div');
     headerActions.className = 'run-header-actions';
@@ -1194,6 +1274,7 @@
       card,
       selectedBadge,
       statusBadge,
+      stepLabel,
       timeMeta,
       stderrBadge,
       cardStopBtn,
@@ -1214,6 +1295,9 @@
     refs.statusBadge.className = `status-badge badge-${run.status}`;
     refs.statusBadge.textContent = formatStatusLabel(run);
     refs.stderrBadge.hidden = !run.hasStderr;
+    const stepText = state.stepLabels.get(run.id) || '';
+    refs.stepLabel.hidden = !stepText;
+    refs.stepLabel.textContent = stepText;
     refs.cardStopBtn.hidden = run.status !== 'running';
     if (run.status === 'running') {
       refs.cardStopBtn.textContent = run.stopRequested ? 'Force Stop' : 'Stop';
@@ -1353,7 +1437,20 @@
         createRunCard(payload);
       }
       updateComposerControls();
+      const onFinalized = state.finalizeWaiters.get(payload.id);
+      state.finalizeWaiters.delete(payload.id);
+      onFinalized?.(payload);
     }
+  }
+
+  function waitForRun(runId) {
+    const run = state.runs.get(runId);
+    if (run && run.status !== 'running') {
+      return Promise.resolve(run);
+    }
+    return new Promise((resolve) => {
+      state.finalizeWaiters.set(runId, resolve);
+    });
   }
 
   async function handleChooseFolder() {
@@ -1372,8 +1469,72 @@
     }
   }
 
+  // Runs the commands in the editor one after another, each in its own card. Stops at the first one
+  // that does not succeed and puts it and the remaining ones back in the editor.
+  async function handleRunSteps() {
+    if (state.startingRun || state.activeRunId !== null || state.stepRun) {
+      return;
+    }
+    const steps = getEditorSteps();
+    const cwd = state.cwd;
+    if (steps.length < 2 || !cwd.trim()) {
+      handleRun();
+      return;
+    }
+
+    showComposerError('');
+    closeAssist();
+    resetHistoryBrowse();
+    const stepRun = { index: 0, total: steps.length, canceled: false };
+    state.stepRun = stepRun;
+    els.commandInput.value = '';
+
+    let problem = '';
+    for (const [index, step] of steps.entries()) {
+      stepRun.index = index;
+      updateComposerControls();
+      if (stepRun.canceled) {
+        problem = 'Stopped before';
+        break;
+      }
+      try {
+        const run = await api.runCommand({ command: step.command, cwd });
+        recordExecutedCommand(step.command);
+        state.stepLabels.set(
+          run.id,
+          `Step ${index + 1}/${steps.length}${step.comment ? ` · ${step.comment}` : ''}`,
+        );
+        if (!state.runs.has(run.id)) {
+          handleRunEvent({ type: 'created', payload: run });
+        }
+        syncCardVisuals(state.runs.get(run.id), state.cards.get(run.id), false);
+        const finished = await waitForRun(run.id);
+        if (finished.status !== 'completed') {
+          problem = `${formatStatusLabel(finished)} at`;
+          break;
+        }
+      } catch (err) {
+        problem = `${err.message || err} — could not run`;
+        break;
+      }
+    }
+
+    state.stepRun = null;
+    if (problem) {
+      const canRestore = !els.commandInput.value.trim();
+      if (canRestore) {
+        setComposerValue(steps.slice(stepRun.index).map((step) => step.source).join('\n'));
+      }
+      const outcome = canRestore
+        ? 'It and any later steps are back in the editor.'
+        : 'Later steps were not run.';
+      showComposerError(`${problem} step ${stepRun.index + 1} of ${steps.length}. ${outcome}`);
+    }
+    updateComposerControls();
+  }
+
   async function handleRun() {
-    if (state.startingRun || state.activeRunId !== null) {
+    if (state.startingRun || state.activeRunId !== null || state.stepRun) {
       return;
     }
     showComposerError('');
@@ -1414,6 +1575,9 @@
   }
 
   async function handleStop(targetRunId) {
+    if (state.stepRun) {
+      state.stepRun.canceled = true;
+    }
     const runId = targetRunId || state.activeRunId;
     if (!runId) {
       return;
@@ -1478,6 +1642,7 @@
   // Composer events
   els.chooseFolderBtn.addEventListener('click', handleChooseFolder);
   els.runBtn.addEventListener('click', handleRun);
+  els.runStepsBtn.addEventListener('click', handleRunSteps);
   els.stopBtn.addEventListener('click', () => handleStop(state.activeRunId));
   els.clearEditorBtn.addEventListener('click', () => {
     els.commandInput.value = '';
@@ -1542,7 +1707,7 @@
   });
 
   // Explicitly only update button enabled state & predictions on input; NEVER auto-run on paste.
-  els.commandInput.addEventListener('input', () => {
+  els.commandInput.addEventListener('input', (e) => {
     showComposerError('');
     resetHistoryBrowse();
     updateComposerControls();
@@ -1551,8 +1716,30 @@
       closeAssist();
       return;
     }
+    if (state.isMac && e.isComposing) {
+      closeAssist();
+      return;
+    }
     updatePredictAssist();
   });
+
+  // No suggestion is shown over unconfirmed IME text; look one up once it is confirmed.
+  els.commandInput.addEventListener('compositionend', () => {
+    if (state.isMac) {
+      updatePredictAssist();
+    }
+  });
+
+  els.commandInput.addEventListener('scroll', () => {
+    els.commandGhost.scrollTop = els.commandInput.scrollTop;
+  });
+
+  // Re-measures when the editor is resized, so the suggestion keeps wrapping with the text.
+  new ResizeObserver(() => {
+    if (state.inlineSuggestion) {
+      setInlineSuggestion(state.inlineSuggestion);
+    }
+  }).observe(els.commandInput);
 
   // Plain Enter runs the command; Shift+Enter inserts a newline;
   // Tab / Right-Arrow completes; Up / Down browses history or selects popup item; Ctrl+R searches history.
@@ -1568,10 +1755,23 @@
       return;
     }
 
-    if (e.key === 'Escape' && state.assist.open) {
+    if (e.key === 'Escape' && (state.assist.open || state.inlineSuggestion)) {
       e.preventDefault();
       closeAssist();
       return;
+    }
+
+    // Same keys as zsh-autosuggestions: Right / End / Ctrl+E accept all, Option+Right the next word.
+    if (state.inlineSuggestion && !e.shiftKey && !e.metaKey) {
+      const plain = !e.ctrlKey && !e.altKey;
+      const acceptAll =
+        (plain && (e.key === 'ArrowRight' || e.key === 'End')) ||
+        (e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'e');
+      const acceptWord = e.altKey && !e.ctrlKey && e.key === 'ArrowRight';
+      if ((acceptAll || acceptWord) && acceptInlineSuggestion({ wordOnly: acceptWord })) {
+        e.preventDefault();
+        return;
+      }
     }
 
     if (e.key === 'Tab' && !e.ctrlKey && !e.metaKey && !e.altKey) {
@@ -1599,7 +1799,11 @@
     }
 
     if (e.key === 'ArrowDown' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
-      if (state.historyBrowse.active) {
+      // On macOS the arrows first move inside a recalled multiline command, as in zsh.
+      if (
+        state.historyBrowse.active &&
+        (!state.isMac || utils.isCursorOnLastLine(els.commandInput.value, els.commandInput.selectionEnd))
+      ) {
         e.preventDefault();
         stepHistoryBrowse(-1);
         return;
@@ -1619,7 +1823,7 @@
       }
       const caretCollapsed = els.commandInput.selectionStart === els.commandInput.selectionEnd;
       if (
-        state.historyBrowse.active ||
+        (state.historyBrowse.active && !state.isMac) ||
         (caretCollapsed && utils.isCursorOnFirstLine(els.commandInput.value, els.commandInput.selectionStart))
       ) {
         if (stepHistoryBrowse(1)) {
@@ -1627,6 +1831,14 @@
           return;
         }
       }
+    }
+
+    if (e.key === 'Enter' && (state.isMac ? e.metaKey : e.ctrlKey) && !e.shiftKey && !e.altKey) {
+      e.preventDefault();
+      if (!e.repeat && els.commandInput.value.trim()) {
+        handleRunSteps();
+      }
+      return;
     }
 
     if (!utils.shouldRunOnComposerKeydown(e)) {
@@ -1639,7 +1851,7 @@
       return;
     }
 
-    if (e.repeat || state.activeRunId !== null || state.startingRun) {
+    if (e.repeat || state.activeRunId !== null || state.startingRun || state.stepRun) {
       return;
     }
     if (!els.commandInput.value.trim()) {
@@ -1682,6 +1894,8 @@
   els.envInsertCmdBtn.addEventListener('click', () => {
     if (state.environment && state.environment.checkCommand) {
       // Inserts text only; does NOT execute.
+      resetHistoryBrowse();
+      closeAssist();
       els.commandInput.value = state.environment.checkCommand;
       updateComposerControls();
       els.commandInput.focus();
@@ -1756,7 +1970,7 @@
     closeAssist();
   });
 
-  // Keep PSReadLine history fresh when returning from an external pwsh window.
+  // Keep shell history fresh when returning from an external Terminal or pwsh window.
   window.addEventListener('focus', () => {
     refreshShellHistory();
   });

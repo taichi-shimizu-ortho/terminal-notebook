@@ -138,18 +138,21 @@
           <div class="editor-row">
             <div class="editor-header">
               <label class="field-label" for="command-input">Command or multiline shell script</label>
-              <span class="hint-text">Enter: Run · Shift+Enter: Newline · Tab/→: Complete · ↑↓ / Ctrl+R: History</span>
+              <span class="hint-text" data-windows-text="Enter: Run · Shift+Enter: Newline · Tab/→: Complete · ↑↓ / Ctrl+R: History">Enter: Run · Shift+Enter: Newline · →: Accept suggestion · ⌥→: Next word · Tab: Complete · ↑↓ / Ctrl+R: History</span>
             </div>
-            <textarea
-              id="command-input"
-              class="command-input"
-              rows="5"
-              spellcheck="false"
-              autocomplete="off"
-              autocorrect="off"
-              autocapitalize="off"
-              placeholder="Paste or type a command. Enter to Run, Shift+Enter for newline, Tab for path/history completion, Ctrl+R for history search."
-            ></textarea>
+            <div class="command-input-wrap">
+              <div id="command-ghost" class="command-ghost" aria-hidden="true" hidden></div>
+              <textarea
+                id="command-input"
+                class="command-input"
+                rows="5"
+                spellcheck="false"
+                autocomplete="off"
+                autocorrect="off"
+                autocapitalize="off"
+                placeholder="Paste or type a command. Enter to Run, Shift+Enter for newline, Tab for path/history completion, Ctrl+R for history search."
+              ></textarea>
+            </div>
             <div id="composer-assist" class="composer-assist" hidden>
               <div class="assist-header">
                 <span id="assist-mode-label" class="assist-mode-label">History suggestions</span>
@@ -157,7 +160,7 @@
                   id="assist-search-input"
                   type="search"
                   class="assist-search-input"
-                  placeholder="Filter PSReadLine &amp; run history…"
+                  placeholder="Filter shell &amp; run history…"
                   spellcheck="false"
                   autocomplete="off"
                   hidden
@@ -177,6 +180,13 @@
           <div class="action-bar">
             <div class="action-buttons">
               <button id="run-btn" type="button" class="btn btn-primary" disabled>Run</button>
+              <button
+                id="run-steps-btn"
+                type="button"
+                class="btn btn-secondary"
+                title="Run each command in its own card, in order, stopping at the first failure (⌘Enter)"
+                hidden
+              ></button>
               <button id="stop-btn" type="button" class="btn btn-danger" disabled>Stop</button>
               <button id="history-search-btn" type="button" class="btn btn-secondary" title="Search PSReadLine &amp; run history (Ctrl+R)">
                 History Search (Ctrl+R)

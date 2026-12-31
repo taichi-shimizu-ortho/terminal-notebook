@@ -53,3 +53,22 @@ test('completePath resolves directories, files, spaces, quotes, and common prefi
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('completePath uses zsh quoting on macOS', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-pathcomp-zsh-'));
+  const complete = (token) => completePath({ cwd: tmpDir, token, platform: 'darwin', homeDir: tmpDir });
+  try {
+    fs.mkdirSync(path.join(tmpDir, 'my folder'));
+    fs.writeFileSync(path.join(tmpDir, 'my folder', "it's $5.txt"), '');
+    fs.mkdirSync(path.join(tmpDir, 'データ'.normalize('NFD')));
+
+    assert.equal(complete('my').commonInsertText, 'my\\ folder/');
+    assert.equal(complete('my\\ folder/it').commonInsertText, "my\\ folder/it\\'s\\ \\$5.txt");
+    assert.equal(complete("'my folder/it").commonInsertText, "'my folder/it'\\''s $5.txt'");
+    assert.equal(complete('"my folder/it').commonInsertText, '"my folder/it\'s \\$5.txt"');
+    assert.equal(complete('~/my').commonInsertText, '~/my\\ folder/');
+    assert.equal(complete('デ'.normalize('NFC')).items.length, 1);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
