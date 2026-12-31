@@ -716,7 +716,7 @@
       els.composerStatus.classList.remove('composer-status-warn');
       els.composerStatus.textContent = state.stepRun
         ? `Running step ${state.stepRun.index + 1} of ${state.stepRun.total}… Stop also cancels the remaining steps.`
-        : `Running ${seqLabel}… Only one command can run at a time.`;
+        : `Running ${seqLabel}… Use the card's Interactive Input box if prompted, or click Stop.`;
       els.runBtn.title = 'Wait for the current command to finish or click Stop';
       const forceLabel = state.isWindows ? 'Force Stop' : 'Force Stop (SIGKILL)';
       els.stopBtn.textContent = activeRun && activeRun.stopRequested ? forceLabel : 'Stop';
@@ -1267,7 +1267,171 @@
     outputEl.textContent = run.output;
 
     outputWrapper.append(outputLabelRow, outputEl);
-    body.append(metaGrid, errorBanner, truncationBanner, outputWrapper);
+
+    // Interactive stdin bar (shown only while this run is active)
+    const stdinBar = document.createElement('div');
+    stdinBar.className = 'run-stdin-bar';
+    stdinBar.hidden = run.status !== 'running';
+    stdinBar.addEventListener('click', (e) => {
+      selectRun(run.id);
+      e.stopPropagation();
+    });
+
+    const stdinHeader = document.createElement('div');
+    stdinHeader.className = 'stdin-bar-header';
+
+    const stdinLabelGroup = document.createElement('div');
+    stdinLabelGroup.className = 'stdin-label-group';
+
+    const stdinLabel = document.createElement('label');
+    const stdinInputId = `stdin-input-${run.id}`;
+    stdinLabel.className = 'stdin-label';
+    stdinLabel.htmlFor = stdinInputId;
+    stdinLabel.textContent = 'Interactive Input (stdin)';
+
+    const stdinHint = document.createElement('span');
+    stdinHint.className = 'stdin-hint';
+    stdinHint.textContent = 'Edit text freely, then press Enter to confirm and send';
+
+    stdinLabelGroup.append(stdinLabel, stdinHint);
+
+    const stdinStatus = document.createElement('span');
+    stdinStatus.className = 'stdin-status';
+    stdinStatus.textContent = run.stdinClosed ? 'stdin closed (EOF)' : 'Ready';
+
+    stdinHeader.append(stdinLabelGroup, stdinStatus);
+
+    const stdinRow = document.createElement('div');
+    stdinRow.className = 'stdin-input-row';
+
+    const stdinInput = document.createElement('input');
+    stdinInput.id = stdinInputId;
+    stdinInput.type = 'text';
+    stdinInput.className = 'stdin-input';
+    stdinInput.placeholder = 'Type input, edit freely, then press Enter to send (empty Enter allowed)…';
+    stdinInput.spellcheck = false;
+    stdinInput.autocomplete = 'off';
+    stdinInput.setAttribute('aria-label', 'Interactive standard input');
+
+    const stdinSendBtn = document.createElement('button');
+    stdinSendBtn.type = 'button';
+    stdinSendBtn.className = 'btn btn-primary btn-sm';
+    stdinSendBtn.textContent = 'Send (Enter)';
+
+    const stdinMaskBtn = document.createElement('button');
+    stdinMaskBtn.type = 'button';
+    stdinMaskBtn.className = 'btn btn-secondary btn-sm';
+    stdinMaskBtn.textContent = 'Hide';
+    stdinMaskBtn.title = 'Hide typed characters (useful for private URLs, tokens, or passwords)';
+    stdinMaskBtn.setAttribute('aria-pressed', 'false');
+
+    const stdinEofBtn = document.createElement('button');
+    stdinEofBtn.type = 'button';
+    stdinEofBtn.className = 'btn btn-secondary btn-sm';
+    stdinEofBtn.textContent = 'EOF';
+    stdinEofBtn.title = 'Close standard input (send EOF)';
+
+    const stdinError = document.createElement('div');
+    stdinError.className = 'stdin-error';
+    stdinError.setAttribute('role', 'alert');
+    stdinError.hidden = true;
+
+    let stdinSentCount = 0;
+    let stdinSending = false;
+
+    const showStdinError = (msg) => {
+      if (!msg) {
+        stdinError.hidden = true;
+        stdinError.textContent = '';
+        return;
+      }
+      stdinError.hidden = false;
+      stdinError.textContent = msg;
+    };
+
+    const sendCurrentStdin = async () => {
+      const currentRun = state.runs.get(run.id);
+      if (!currentRun || currentRun.status !== 'running' || currentRun.stdinClosed || stdinSending) {
+        return;
+      }
+      if (typeof api.sendInput !== 'function') {
+        showStdinError('Interactive input API is unavailable.');
+        return;
+      }
+      stdinSending = true;
+      stdinSendBtn.disabled = true;
+      showStdinError('');
+      const valueToSend = stdinInput.value;
+      try {
+        const res = await api.sendInput({ runId: run.id, text: valueToSend });
+        if (res && res.sent) {
+          stdinSentCount += 1;
+          stdinInput.value = '';
+          stdinStatus.classList.remove('is-closed');
+          stdinStatus.textContent = `Sent (#${stdinSentCount})`;
+          stdinInput.focus();
+        } else if (res && res.reason === 'stdin_closed') {
+          currentRun.stdinClosed = true;
+          syncCardVisuals(currentRun, refs, false);
+        } else if (res && res.reason && res.reason !== 'already_finalized') {
+          showStdinError(`Could not send input (${res.reason}).`);
+        }
+      } catch (err) {
+        showStdinError(`Failed to send input: ${err.message || err}`);
+      } finally {
+        stdinSending = false;
+        const latestRun = state.runs.get(run.id);
+        stdinSendBtn.disabled = !latestRun || latestRun.status !== 'running' || Boolean(latestRun.stdinClosed);
+      }
+    };
+
+    stdinInput.addEventListener('keydown', (e) => {
+      if (!utils.shouldSendStdinOnKeydown(e)) {
+        return;
+      }
+      e.preventDefault();
+      if (e.repeat) {
+        return;
+      }
+      sendCurrentStdin();
+    });
+
+    stdinSendBtn.addEventListener('click', () => {
+      sendCurrentStdin();
+    });
+
+    stdinMaskBtn.addEventListener('click', () => {
+      const masked = stdinInput.type !== 'password';
+      stdinInput.type = masked ? 'password' : 'text';
+      stdinMaskBtn.textContent = masked ? 'Show' : 'Hide';
+      stdinMaskBtn.classList.toggle('btn-toggle-active', masked);
+      stdinMaskBtn.setAttribute('aria-pressed', String(masked));
+      stdinInput.focus();
+    });
+
+    stdinEofBtn.addEventListener('click', async () => {
+      const currentRun = state.runs.get(run.id);
+      if (!currentRun || currentRun.status !== 'running' || currentRun.stdinClosed) {
+        return;
+      }
+      if (typeof api.closeStdin !== 'function') {
+        showStdinError('Close stdin API is unavailable.');
+        return;
+      }
+      showStdinError('');
+      try {
+        await api.closeStdin(run.id);
+        currentRun.stdinClosed = true;
+        syncCardVisuals(currentRun, refs, false);
+      } catch (err) {
+        showStdinError(`Failed to send EOF: ${err.message || err}`);
+      }
+    });
+
+    stdinRow.append(stdinInput, stdinSendBtn, stdinMaskBtn, stdinEofBtn);
+    stdinBar.append(stdinHeader, stdinRow, stdinError);
+
+    body.append(metaGrid, errorBanner, truncationBanner, outputWrapper, stdinBar);
     card.append(header, body);
 
     const refs = {
@@ -1282,6 +1446,13 @@
       truncationBanner,
       outputStats,
       outputEl,
+      stdinBar,
+      stdinInput,
+      stdinSendBtn,
+      stdinMaskBtn,
+      stdinEofBtn,
+      stdinStatus,
+      stdinError,
     };
 
     state.cards.set(run.id, refs);
@@ -1301,6 +1472,25 @@
     refs.cardStopBtn.hidden = run.status !== 'running';
     if (run.status === 'running') {
       refs.cardStopBtn.textContent = run.stopRequested ? 'Force Stop' : 'Stop';
+    }
+
+    if (refs.stdinBar) {
+      const isRunning = run.status === 'running';
+      refs.stdinBar.hidden = !isRunning;
+      if (isRunning) {
+        const closed = Boolean(run.stdinClosed);
+        refs.stdinInput.disabled = closed;
+        refs.stdinSendBtn.disabled = closed;
+        refs.stdinEofBtn.disabled = closed;
+        if (closed) {
+          refs.stdinStatus.classList.add('is-closed');
+          refs.stdinStatus.textContent = 'stdin closed (EOF)';
+        }
+      } else {
+        refs.stdinInput.value = '';
+        refs.stdinError.hidden = true;
+        refs.stdinError.textContent = '';
+      }
     }
 
     const startStr = formatTime(run.startedAt);
@@ -1422,6 +1612,19 @@
       run.truncated = payload.truncated;
       run.hasStderr = payload.hasStderr;
       scheduleOutputFlush(run.id);
+      return;
+    }
+
+    if (type === 'stdin-closed') {
+      const run = state.runs.get(payload.id);
+      if (!run) {
+        return;
+      }
+      run.stdinClosed = true;
+      const refs = state.cards.get(payload.id);
+      if (refs) {
+        syncCardVisuals(run, refs, false);
+      }
       return;
     }
 

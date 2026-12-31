@@ -11,6 +11,7 @@ const COMMAND_ENV_VAR = 'TERMINAL_NOTEBOOK_COMMAND';
 // UTF-8 output is configured, which keeps Japanese parse errors readable on non-UTF-8 code pages.
 const POWERSHELL_BOOTSTRAP = `
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding $false
+try { [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false } catch {}
 $OutputEncoding = [Console]::OutputEncoding
 $ProgressPreference = 'SilentlyContinue'
 if ($PSStyle) { $PSStyle.OutputRendering = 'PlainText' }
@@ -79,12 +80,16 @@ function createPowerShellProfile(shell, label) {
     label,
     buildLaunch(command, env) {
       const childEnv = { ...env, [COMMAND_ENV_VAR]: command };
-      // Python otherwise encodes piped output with the legacy ANSI code page (e.g. cp932).
+      // Python otherwise encodes piped output with the legacy ANSI code page (e.g. cp932)
+      // and buffers stdout when piped, hiding interactive input() prompts until exit.
       if (getEnvValue(env, 'PYTHONIOENCODING', 'win32') === undefined) {
         childEnv.PYTHONIOENCODING = 'utf-8';
       }
+      if (getEnvValue(env, 'PYTHONUNBUFFERED', 'win32') === undefined) {
+        childEnv.PYTHONUNBUFFERED = '1';
+      }
       return {
-        args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', POWERSHELL_BOOTSTRAP],
+        args: ['-NoLogo', '-NoProfile', '-Command', POWERSHELL_BOOTSTRAP],
         env: childEnv,
         // A detached child would open its own console window on Windows.
         options: { detached: false, windowsHide: true },

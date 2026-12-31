@@ -10,6 +10,7 @@ const {
   formatCommandAndOutput,
   findTextMatches,
   shouldRunOnComposerKeydown,
+  shouldSendStdinOnKeydown,
   mergeCommandHistory,
   findHistorySuggestions,
   extractPathTokenAtCursor,
@@ -96,6 +97,29 @@ test('shouldRunOnComposerKeydown triggers only on plain non-composing Enter', ()
   assert.equal(shouldRunOnComposerKeydown({ key: 'v', ctrlKey: true }), false);
   assert.equal(shouldRunOnComposerKeydown({ key: 'a' }), false);
   assert.equal(shouldRunOnComposerKeydown(null), false);
+});
+
+test('shouldSendStdinOnKeydown sends only on plain non-composing Enter', () => {
+  assert.equal(shouldSendStdinOnKeydown({ key: 'Enter' }), true);
+  assert.equal(
+    shouldSendStdinOnKeydown({
+      key: 'Enter',
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      isComposing: false,
+      keyCode: 13,
+    }),
+    true,
+  );
+  assert.equal(shouldSendStdinOnKeydown({ key: 'Enter', isComposing: true }), false);
+  assert.equal(shouldSendStdinOnKeydown({ key: 'Enter', keyCode: 229 }), false);
+  assert.equal(shouldSendStdinOnKeydown({ key: 'Enter', shiftKey: true }), false);
+  assert.equal(shouldSendStdinOnKeydown({ key: 'Enter', ctrlKey: true }), false);
+  assert.equal(shouldSendStdinOnKeydown({ key: 'Backspace' }), false);
+  assert.equal(shouldSendStdinOnKeydown({ key: 'a' }), false);
+  assert.equal(shouldSendStdinOnKeydown(null), false);
 });
 
 test('mergeCommandHistory and findHistorySuggestions rank prefix before substring and support search mode', () => {

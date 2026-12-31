@@ -257,17 +257,167 @@ test('truncates long UTF-8 output cleanly without corrupting multibyte character
   assert.equal(followUpDone.output, `clean follow-up${EOL}`);
 });
 
-test('does not hang on stdin prompts because stdin is ignored', async () => {
+function waitForOutputMatch(runner, runId, pattern, timeoutMs = 10000) {
+  return new Promise((resolve, reject) => {
+    const existing = runner.getRun(runId);
+    if (existing && pattern.test(existing.output)) {
+      resolve(existing.output);
+      return;
+    }
+
+    const timer = setTimeout(() => {
+      runner.off('run:chunk', onChunk);
+      runner.off('run:finalized', onFinalized);
+      reject(new Error(`Timed out waiting for output matching ${pattern} on run ${runId}.`));
+    }, timeoutMs);
+
+    const check = () => {
+      const current = runner.getRun(runId);
+      if (current && pattern.test(current.output)) {
+        clearTimeout(timer);
+        runner.off('run:chunk', onChunk);
+        runner.off('run:finalized', onFinalized);
+        resolve(current.output);
+      }
+    };
+
+    const onChunk = (chunk) => {
+      if (chunk.id === runId) {
+        check();
+      }
+    };
+
+    const onFinalized = (run) => {
+      if (run.id === runId) {
+        check();
+        clearTimeout(timer);
+        runner.off('run:chunk', onChunk);
+        runner.off('run:finalized', onFinalized);
+        reject(new Error(`Run ${runId} finalized before matching ${pattern}. Output: ${run.output}`));
+      }
+    };
+
+    runner.on('run:chunk', onChunk);
+    runner.on('run:finalized', onFinalized);
+  });
+}
+
+test('supports multi-step interactive UTF-8 stdin prompts (readline/promises) and empty default Enter', async () => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-stdin-'));
+  const scriptPath = path.join(tempDir, 'prompt.mjs');
+  fs.writeFileSync(
+    scriptPath,
+    `
+import { createInterface } from 'node:readline/promises';
+import { stdin as input, stdout as output } from 'node:process';
+
+const rl = createInterface({ input, output });
+try {
+  const label = (await rl.question('カレンダー名（例: 自分の勤務カレンダー）: ')).trim() || 'Googleカレンダー';
+  const note = (await rl.question('メモ（空欄可）: ')).trim() || '(default)';
+  const secret = (await rl.question('非公開URL: ')).trim();
+  console.log(\`RESULT:\${label}|\${note}|len=\${secret.length}\`);
+} finally {
+  rl.close();
+}
+`,
+    'utf8',
+  );
+
+  try {
+    const runner = new CommandRunner();
+    assert.deepEqual(runner.sendInput({ text: 'idle' }), { sent: false, reason: 'no_active_run' });
+
+    const run = runner.start({ command: 'node prompt.mjs', cwd: tempDir });
+    await waitForOutputMatch(runner, run.id, /カレンダー名（例: 自分の勤務カレンダー）:/);
+
+    assert.deepEqual(runner.sendInput({ runId: 'wrong-id', text: 'x' }), {
+      sent: false,
+      reason: 'run_mismatch',
+    });
+
+    const firstSend = runner.sendInput({ runId: run.id, text: '自分の勤務カレンダー' });
+    assert.equal(firstSend.sent, true);
+
+    await waitForOutputMatch(runner, run.id, /メモ（空欄可）:/);
+    // Empty Enter accepts default value
+    const secondSend = runner.sendInput({ runId: run.id, text: '' });
+    assert.equal(secondSend.sent, true);
+
+    await waitForOutputMatch(runner, run.id, /非公開URL:/);
+    const secretUrl = 'https://calendar.google.com/calendar/ical/secret-token/basic.ics';
+    const thirdSend = runner.sendInput({ runId: run.id, text: secretUrl });
+    assert.equal(thirdSend.sent, true);
+
+    const done = await waitForFinalized(runner, run.id);
+    assert.equal(done.status, 'completed');
+    assert.equal(done.exitCode, 0);
+    assert.match(done.output, new RegExp(`RESULT:自分の勤務カレンダー\\|\\(default\\)\\|len=${secretUrl.length}`));
+    // Sent stdin is never injected by CommandRunner into captured output (protects secrets).
+    assert.equal(done.output.includes(secretUrl), false);
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('supports shell-native interactive UTF-8 input and closeStdin (EOF)', async () => {
   const runner = new CommandRunner();
   const run = runner.start({
     command: forShell(
-      'read -r answer || echo "stdin-closed"',
-      'try { Read-Host "answer" } catch { echo "stdin-closed" }',
+      'printf "PROMPT1:"; read -r a; printf "GOT:%s\\n" "$a"',
+      '$a = Read-Host "PROMPT1"; Write-Output "GOT:$a"',
     ),
     cwd: os.tmpdir(),
   });
-  const done = await waitForFinalized(runner, run.id);
 
+  if (!isWindows) {
+    await waitForOutputMatch(runner, run.id, /PROMPT1:/);
+  } else {
+    // PowerShell Read-Host over redirected stdin may not print its prompt string before reading.
+    await new Promise((r) => setTimeout(r, 400));
+  }
+
+  const sendRes = runner.sendInput({ runId: run.id, text: 'テスト入力' });
+  assert.equal(sendRes.sent, true);
+
+  const done = await waitForFinalized(runner, run.id);
   assert.equal(done.status, 'completed');
-  assert.equal(done.output.trim(), 'stdin-closed');
+  assert.match(done.output, /GOT:テスト入力/);
+
+  // Test closeStdin (EOF) cleanly finishes a process reading stdin until EOF
+  const eofEvents = [];
+  runner.on('run:stdin-closed', (info) => eofEvents.push(info));
+
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tn-eof-'));
+  fs.writeFileSync(
+    path.join(tempDir, 'eof.mjs'),
+    `
+process.stdout.write('READY\\n');
+let data = '';
+process.stdin.setEncoding('utf8');
+process.stdin.on('data', (chunk) => { data += chunk; });
+process.stdin.on('end', () => { process.stdout.write('EOF:' + data.trim() + '\\n'); });
+`,
+    'utf8',
+  );
+
+  try {
+    const eofRun = runner.start({ command: 'node eof.mjs', cwd: tempDir });
+    await waitForOutputMatch(runner, eofRun.id, /READY/);
+
+    assert.equal(runner.sendInput({ runId: eofRun.id, text: 'hello-eof' }).sent, true);
+    const closeRes = runner.closeStdin(eofRun.id);
+    assert.equal(closeRes.closed, true);
+    assert.deepEqual(runner.sendInput({ runId: eofRun.id, text: 'too-late' }), {
+      sent: false,
+      reason: 'stdin_closed',
+    });
+
+    const eofDone = await waitForFinalized(runner, eofRun.id);
+    assert.equal(eofDone.status, 'completed');
+    assert.match(eofDone.output, /EOF:hello-eof/);
+    assert.ok(eofEvents.some((e) => e.id === eofRun.id));
+  } finally {
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  }
 });

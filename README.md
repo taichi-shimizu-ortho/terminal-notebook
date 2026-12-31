@@ -25,6 +25,33 @@ npm start
 >
 > In PowerShell: `$env:NODE_USE_ENV_PROXY=1; node node_modules/electron/install.js`
 
+### Start Menu Shortcut (Windows)
+
+There is no packaged `.exe`, so create a shortcut that starts Electron with this folder. In PowerShell, from the project folder:
+
+1. Install the dependencies and make sure Electron's binary is downloaded (`npm install` alone may not fetch it until the first launch):
+
+   ```powershell
+   npm.cmd install
+   node node_modules/electron/install.js
+   ```
+
+2. Create the shortcut:
+
+   ```powershell
+   $dir = (Get-Location).Path
+   $lnk = Join-Path ([Environment]::GetFolderPath('Programs')) 'Terminal Notebook.lnk'
+   $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
+   $s.TargetPath = "$dir\node_modules\electron\dist\electron.exe"
+   $s.Arguments = "`"$dir`""
+   $s.WorkingDirectory = $dir
+   $s.Save()
+   ```
+
+3. Press the Windows key, search for **Terminal Notebook**, right-click it, and choose **Pin to Start**.
+
+The shortcut shows Electron's default icon. It stores absolute paths: if you move the project folder, run step 2 again; if you delete `node_modules`, run step 1 again. To remove it, delete `Terminal Notebook.lnk` from the folder that opens with `explorer.exe shell:Programs`.
+
 ### Run Automated Tests
 
 ```bash
@@ -59,15 +86,16 @@ npm test
 ## Shell Behavior, Security & Limitations
 
 ### How commands are executed
-- On macOS, commands are executed from the Electron main process using Node.js `child_process.spawn('/bin/zsh', ['-c', command], { cwd, stdio: ['ignore', 'pipe', 'pipe'], detached: true })`.
+- On macOS, commands are executed from the Electron main process using Node.js `child_process.spawn('/bin/zsh', ['-c', command], { cwd, stdio: ['pipe', 'pipe', 'pipe'], detached: true })`.
 - The working directory is passed via `spawn`'s `cwd` option rather than interpolated into the shell script, so folders containing spaces, Japanese characters, or shell metacharacters work safely.
 - Only **one active run** is allowed at a time.
+- **Interactive stdin input:** While a run is active, an **Interactive Input (stdin)** text box appears directly below the card's captured output. You can type, paste, and freely edit text (including Japanese IME conversion), then press **Enter** (or click **Send (Enter)**) to confirm and send that line to the running command's standard input (empty Enter is supported for default answers). A **Hide** toggle masks typed characters for sensitive inputs (private URLs, tokens), and **EOF** closes standard input. Sent input is never written to history or injected into captured output by the app.
 - Both `stdout` and `stderr` are captured and attached to the active run. **Exact cross-stream ordering between `stdout` and `stderr` is not guaranteed** because OS pipe buffering delivers chunks independently.
 - A run card is finalized only after stdio streams close (`close` event). Launch failures (`Launch Error`), non-zero exit codes (`Exit <N>`), external signal termination (`Signal <SIG>`), and user-requested stops (`Stopped`) are reported distinctly.
 
 ### Windows differences
 - **Commands are PowerShell, not zsh/bash.** Paste PowerShell commands; a zsh/bash script will generally not work. The shell in use is shown in the header. `&&` and `||` need PowerShell 7.
-- PowerShell runs with `-NoProfile -NonInteractive`, so aliases and functions from your profile are not available and prompts fail instead of waiting. The app does not change your execution policy: if it is `Restricted`, use `npm.cmd` instead of `npm`.
+- PowerShell runs with `-NoProfile`, so aliases and functions from your profile are not available. Both UTF-8 output and UTF-8 stdin (`[Console]::InputEncoding`) are configured so interactive prompts (such as Node `readline`, Python `input()`, and PowerShell `Read-Host`) work with Japanese text. The app does not change your execution policy: if it is `Restricted`, use `npm.cmd` instead of `npm`.
 - The command is passed to PowerShell through a temporary environment variable that is removed before your command runs. It is not written to disk.
 - Output is captured as UTF-8. `PYTHONIOENCODING=utf-8` is set for the command unless you already define it, because Python otherwise uses the legacy code page (such as cp932) for piped output. Other programs that always write a legacy code page may still appear garbled.
 - The exit code is that of the last command, as in zsh. A failed cmdlet or an uncaught error reports `Exit 1`.
@@ -92,7 +120,7 @@ npm test
 - **Secrets warning:** Commands and captured outputs may contain API keys, tokens, passwords, or private paths and are stored unencrypted on local disk when opt-in history is enabled. Use **History → Delete Local History** to remove the history file from disk at any time.
 
 ### Out of scope
-- Interactive stdin prompts, PTY emulation, `sudo` password prompts, and full-screen terminal apps (`vim`, `less`, `top`, etc.) are out of scope. Standard input is closed (`stdio: 'ignore'`), and the app never answers prompts automatically.
+- Full PTY emulation, raw-keystroke / TUI / full-screen terminal apps (`vim`, `less`, `top`, arrow-key menus), and TTY-only password prompts (`sudo` reading `/dev/tty`) are out of scope. Standard line-based interactive stdin prompts (such as Node `readline`, Python `input()`, `read`, and `Read-Host`) are supported via the running card's Interactive Input text box, and the app never answers prompts automatically.
 - No Monica API, browser automation, remote execution, telemetry, or automatic sharing.
 
 ### Security, permissions, and `PATH` behavior
