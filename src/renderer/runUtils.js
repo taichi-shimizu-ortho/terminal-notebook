@@ -195,10 +195,32 @@
   }
 
   /**
-   * Extracts the shell token immediately preceding `cursorPos` for path completion.
-   * Respects double/single-quoted segments containing spaces.
+   * zsh-autosuggestions' default "history" strategy: the rest of the most recent command that starts
+   * with exactly what is typed (case-sensitive), or '' when there is none.
    */
-  function extractPathTokenAtCursor(text, cursorPos) {
+  function findInlineSuggestion(entries, buffer) {
+    if (!Array.isArray(entries) || typeof buffer !== 'string' || buffer.length === 0) {
+      return '';
+    }
+    const match = entries.find((entry) => entry.startsWith(buffer));
+    return match ? match.slice(buffer.length) : '';
+  }
+
+  /**
+   * The part of an inline suggestion that zsh's forward-word (Option+Right) accepts: the rest of the
+   * current word plus the separators after it. Punctuation follows zsh's default WORDCHARS.
+   */
+  function takeNextSuggestionWord(suggestion) {
+    return /^[\p{L}\p{M}\p{N}*?_\-.[\]~=/&;!#$%^(){}<>]*[^\p{L}\p{M}\p{N}*?_\-.[\]~=/&;!#$%^(){}<>]*/u.exec(suggestion)[0];
+  }
+
+  /**
+   * Extracts the shell token immediately preceding `cursorPos` for path completion.
+   * Respects double/single-quoted segments containing spaces and, with `backslashEscapes` (zsh),
+   * escaped characters such as `My\\ Folder`.
+   */
+  function extractPathTokenAtCursor(text, cursorPos, options = {}) {
+    const backslashEscapes = Boolean(options.backslashEscapes);
     const str = typeof text === 'string' ? text : '';
     const pos = Math.max(0, Math.min(typeof cursorPos === 'number' ? cursorPos : str.length, str.length));
     const lineStart = str.lastIndexOf('\n', pos - 1) + 1;
@@ -210,6 +232,10 @@
 
     for (let i = 0; i < lineBeforeCursor.length; i += 1) {
       const ch = lineBeforeCursor[i];
+      if (backslashEscapes && ch === '\\' && inQuote !== "'") {
+        i += 1;
+        continue;
+      }
       if (inQuote) {
         if (ch === inQuote) {
           inQuote = '';
@@ -263,6 +289,180 @@
     return text.indexOf('\n', cursorPos) === -1;
   }
 
+  // Commands that change the shell itself (folder, variables, options, control flow), so whatever
+  // follows them has to run in the same shell.
+  const SAME_SHELL_WORDS = new Set(
+    (
+      'cd chdir pushd popd export source . alias unalias eval set unset setopt unsetopt emulate typeset declare ' +
+      'local integer float readonly let read vared getopts shift trap umask ulimit autoload zmodload hash rehash ' +
+      'enable disable unfunction exec exit return logout wait fg bg disown ' +
+      'if for foreach while until case select repeat function coproc {'
+    ).split(' '),
+  );
+  const COMMAND_PREFIX_WORDS = new Set(['!', '-', 'builtin', 'command', 'noglob', 'nocorrect', 'time']);
+  const ASSIGNMENT_WORD = /^[A-Za-z_]\w*(?:\[[^\]]*\])?\+?=/;
+  // $?, $!, $$, $_ and $match refer to the previous command or to the shell process.
+  const CROSS_STEP_PARAMETER = /\$\{?(?:[?!$]|_(?!\w)|status\b|pipestatus\b|match\b|MATCH\b)/;
+  const ASSIGNING_EXPANSION = /\$\{\w+:?:?=/;
+
+  /**
+   * Splits a pasted zsh script into commands that can run one after another in separate shells.
+   * Comments and blank lines are not commands; quotes, (…), trailing \ and trailing | && || keep
+   * lines together. Splitting must not change what the script does, so from the first line that later
+   * lines may depend on (cd, variables, loops, heredocs, background jobs…) the rest stays one step.
+   *
+   * Returns [{ command, comment, source }]: `command` has no top-level comments, `source` is the
+   * original text.
+   */
+  function splitShellSteps(script) {
+    const text = typeof script === 'string' ? script.replace(/\r\n?/g, '\n') : '';
+    const steps = [];
+    let start = 0;
+    let command = '';
+    let comments = [];
+    let word = '';
+    let expectsCommand = true;
+    let onlyAssignments = false;
+    let endsWithOperator = false;
+    let sameShell = false;
+    let nesting = []; // closing characters of the open quotes and brackets
+
+    const cleanComment = (line) => line.trim().replace(/^#+\s*/, '');
+    const endWord = () => {
+      if (!word) {
+        return;
+      }
+      if (expectsCommand && ASSIGNMENT_WORD.test(word)) {
+        onlyAssignments = true;
+      } else {
+        if (expectsCommand && SAME_SHELL_WORDS.has(word)) {
+          sameShell = true;
+        }
+        expectsCommand = expectsCommand && COMMAND_PREFIX_WORDS.has(word);
+        onlyAssignments = false;
+      }
+      endsWithOperator = false;
+      word = '';
+    };
+    const endSimpleCommand = () => {
+      endWord();
+      sameShell = sameShell || onlyAssignments;
+      expectsCommand = true;
+      onlyAssignments = false;
+    };
+    const pushStep = (stepCommand, end) => {
+      if (stepCommand.trim()) {
+        steps.push({
+          command: stepCommand.trim(),
+          comment: comments.filter(Boolean).join(' '),
+          source: text.slice(start, end).trim(),
+        });
+        comments = [];
+      }
+    };
+    const pushRest = () => {
+      // Comments inside the rest stay in the script; only those above it become its label.
+      const lead = /^(?:[ \t]*(?:#.*)?\n)*/.exec(text.slice(start))[0];
+      comments = lead.split('\n').map(cleanComment);
+      pushStep(text.slice(start + lead.length), text.length);
+      return steps;
+    };
+
+    let i = 0;
+    while (i < text.length) {
+      const ch = text[i];
+      const closer = nesting[nesting.length - 1];
+      let taken = 1;
+
+      if (closer === "'" || closer === "$'") {
+        if (closer === "$'" && ch === '\\') {
+          taken = 2;
+        } else if (ch === "'") {
+          nesting.pop();
+        }
+      } else if (ch === '\\') {
+        taken = 2;
+        if (!closer && text[i + 1] !== '\n') {
+          word += text.slice(i, i + 2);
+        }
+      } else if (ch === closer) {
+        nesting.pop();
+      } else if (ch === '"' || ch === '`') {
+        nesting.push(ch);
+        word += closer ? '' : ch;
+      } else if (ch === '$' && (text[i + 1] === '(' || text[i + 1] === '{')) {
+        nesting.push(text[i + 1] === '(' ? ')' : '}');
+        word += closer ? '' : ch;
+        taken = 2;
+      } else if (closer === '"') {
+        // Plain text inside double quotes.
+      } else if (ch === "'") {
+        nesting.push(text[i - 1] === '$' ? "$'" : "'");
+        word += closer ? '' : ch;
+      } else if (ch === '#' && closer !== '}' && (i === 0 || /[\s;&|]/.test(text[i - 1]))) {
+        const lineEnd = text.indexOf('\n', i);
+        const commentEnd = lineEnd === -1 ? text.length : lineEnd;
+        if (!closer) {
+          comments.push(cleanComment(text.slice(i, commentEnd)));
+          command = command.replace(/[ \t]+$/, '');
+          i = commentEnd;
+          continue;
+        }
+        taken = commentEnd - i;
+      } else if (ch === '<' && text[i + 1] === '<') {
+        if (text[i + 2] !== '<') {
+          return pushRest(); // heredoc
+        }
+        taken = 3;
+      } else if (ch === '(') {
+        // "name()" defines a function and "((…))" or "x=(…)" can set variables.
+        if (!closer && (/^\(\s*[()]/.test(text.slice(i, i + 20)) || ASSIGNMENT_WORD.test(word))) {
+          return pushRest();
+        }
+        nesting.push(')');
+        endsWithOperator = false;
+      } else if (closer) {
+        // Anything else inside brackets belongs to the current command.
+      } else if (ch === ' ' || ch === '\t') {
+        endWord();
+      } else if (ch === '&' && !/[<>&|]/.test(text[i - 1] || '') && !/[>&]/.test(text[i + 1] || '')) {
+        return pushRest(); // background job
+      } else if (ch === ';' || ch === '|' || (ch === '&' && text[i + 1] === '&')) {
+        endSimpleCommand();
+        endsWithOperator = ch !== ';';
+        taken = /^(?:&&|\|\||\|&)/.test(text.slice(i, i + 2)) ? 2 : 1;
+      } else if (ch === '\n') {
+        endSimpleCommand();
+        if (sameShell) {
+          return pushRest();
+        }
+        if (!endsWithOperator && command.trim()) {
+          pushStep(command, i);
+          command = '';
+          start = i + 1;
+          i += 1;
+          continue;
+        }
+      } else {
+        word += ch;
+      }
+
+      command += text.slice(i, i + taken);
+      i += taken;
+    }
+
+    endSimpleCommand();
+    if (nesting.length > 0 || sameShell) {
+      return pushRest();
+    }
+    pushStep(command, text.length);
+
+    if (steps.length > 1 && (CROSS_STEP_PARAMETER.test(text) || ASSIGNING_EXPANSION.test(text))) {
+      return [{ command: text.trim(), comment: '', source: text.trim() }];
+    }
+    return steps;
+  }
+
   return {
     COMMAND_HEADER,
     OUTPUT_HEADER,
@@ -272,8 +472,11 @@
     shouldSendStdinOnKeydown,
     mergeCommandHistory,
     findHistorySuggestions,
+    findInlineSuggestion,
+    takeNextSuggestionWord,
     extractPathTokenAtCursor,
     isCursorOnFirstLine,
     isCursorOnLastLine,
+    splitShellSteps,
   };
 });
